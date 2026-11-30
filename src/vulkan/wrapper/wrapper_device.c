@@ -3367,6 +3367,12 @@ wrapper_EndCommandBuffer(VkCommandBuffer commandBuffer)
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    VkResult result = wcb->device->dispatch_table.EndCommandBuffer(
       wcb->dispatch_handle);
+   if (result != VK_SUCCESS) {
+      fprintf(stderr, "[WRAPPER_DIAG] vkEndCommandBuffer (%s): %s (%d)\n",
+              wcb->secondary ? "secondary" : "primary",
+              vk_Result_to_str(result), (int)result);
+      fflush(stderr);
+   }
    return result;
 }
 
