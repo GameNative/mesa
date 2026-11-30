@@ -4653,6 +4653,14 @@ wrapper_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
       }
       simple_mtx_unlock(&device->resource_mutex);
    }
+   /* Let the driver return storage from completed recording batches instead
+    * of retaining the peak allocation of every recycled pool. */
+   const char *app = device->physical->instance->vk.app_info.app_name;
+   const char *steam_id = getenv("SteamAppId");
+   if ((app && strcmp(app, "Hellforged.exe") == 0) ||
+       (steam_id && strcmp(steam_id, "4692610") == 0))
+      flags |= VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT;
+
    return device->dispatch_table.ResetCommandPool(device->dispatch_handle,
                                                   commandPool, flags);
 }
