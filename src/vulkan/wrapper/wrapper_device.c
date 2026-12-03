@@ -22,6 +22,7 @@
 #include "vk_util.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 
 const struct vk_device_extension_table wrapper_device_extensions =
 {
@@ -4674,25 +4675,28 @@ wrapper_fault_addr_type_str(VkDeviceFaultAddressTypeEXT t)
  * device-lost is precisely when you most need this and least want it hidden
  * behind a log flag a tester forgot to set. */
 static void
-wrapper_log_device_fault(struct wrapper_device *device)
+wrapper_log_device_fault(struct wrapper_device *device, const char *operation)
 {
+   if (p_atomic_cmpxchg(&device->diagnostic_loss_reported, 0, 1))
+      return;
+
    PFN_vkGetDeviceFaultInfoEXT get_fault_info =
       device->dispatch_table.GetDeviceFaultInfoEXT;
 
+   fprintf(stderr, "[WRAPPER_DIAG] DEVICE_LOST at %s; submit calls=%u; fault query=%s\n",
+           operation, p_atomic_read(&device->diagnostic_submit_count),
+           device->device_fault_enabled && get_fault_info ? "available" : "unavailable");
    if (!device->device_fault_enabled || !get_fault_info)
-      return;
-
-   static int diag = -1;
-   if (diag == -1)
-      diag = getenv("WRAPPER_DIAG") ? atoi(getenv("WRAPPER_DIAG")) : 0;
-   if (!diag)
       return;
 
    VkDeviceFaultCountsEXT counts = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT,
    };
-   if (get_fault_info(device->dispatch_handle, &counts, NULL) != VK_SUCCESS)
+   VkResult result = get_fault_info(device->dispatch_handle, &counts, NULL);
+   if (result != VK_SUCCESS) {
+      fprintf(stderr, "[WRAPPER_DIAG] fault counts query returned %d\n", result);
       return;
+   }
 
    VkDeviceFaultInfoEXT info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT,
@@ -4707,7 +4711,9 @@ wrapper_log_device_fault(struct wrapper_device *device)
    counts.vendorBinarySize = 0;
 
 #define DF(...) fprintf(stderr, "[WRAPPER_DIAG] " __VA_ARGS__)
-   if (get_fault_info(device->dispatch_handle, &counts, &info) == VK_SUCCESS) {
+   result = get_fault_info(device->dispatch_handle, &counts, &info);
+   DF("fault details query returned %d\n", result);
+   if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
       DF("==== VK_ERROR_DEVICE_LOST: GPU fault report ====\n");
       DF("  description: %s\n", info.description);
 
@@ -4740,6 +4746,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   p_atomic_inc(&queue->device->diagnostic_submit_count);
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
@@ -4774,7 +4781,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
       simple_mtx_unlock(&queue->device->query_reset_mutex);
 
    if (result == VK_ERROR_DEVICE_LOST)
-      wrapper_log_device_fault(queue->device);
+      wrapper_log_device_fault(queue->device, "QueueSubmit");
 
    for (int i = 0; i < submitCount; i++)
       free((void *)wrapper_submits[i].pCommandBuffers);
@@ -4787,6 +4794,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                      const VkSubmitInfo2* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   p_atomic_inc(&queue->device->diagnostic_submit_count);
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
@@ -4973,7 +4981,7 @@ legacy_submit_cleanup:
       simple_mtx_unlock(&queue->device->query_reset_mutex);
 
    if (result == VK_ERROR_DEVICE_LOST)
-      wrapper_log_device_fault(queue->device);
+      wrapper_log_device_fault(queue->device, "QueueSubmit2");
 
    for (int i = 0; i < submitCount; i++)
       free((void *)wrapper_submits[i].pCommandBufferInfos);
@@ -5051,6 +5059,8 @@ wrapper_WaitForFences(VkDevice _device,
 
    res = device->dispatch_table.WaitForFences(device->dispatch_handle,
      fenceCount, pFences, waitAll, timeout);
+   if (res == VK_ERROR_DEVICE_LOST)
+      wrapper_log_device_fault(device, "WaitForFences");
 
    return res;
 }
