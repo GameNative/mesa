@@ -121,6 +121,8 @@ struct wrapper_device {
 
    bool emulate_null_descriptor;
    bool device_fault_enabled;
+   uint32_t diagnostic_submit_count;
+   uint32_t diagnostic_loss_reported;
    bool emulate_imageless_framebuffer;
    bool emulate_depth_clip_enable;
 
