@@ -202,6 +202,10 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
 
    while (current != NULL) {
       switch(current->sType) {
+          case VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO:
+             /* Loader-layer routing data is not a physical driver feature. */
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT: {
              VkPhysicalDeviceTransformFeedbackFeaturesEXT *transform_features =
                 (VkPhysicalDeviceTransformFeedbackFeaturesEXT *)current;

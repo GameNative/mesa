@@ -181,6 +181,7 @@ struct wsi_device {
 
    bool sw;
    bool forcesync;
+   bool use_fence_for_implicit_present;
 
    bool needs_blit;
    bool emulate_bgra8;
