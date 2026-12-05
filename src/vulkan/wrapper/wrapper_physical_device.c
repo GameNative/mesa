@@ -460,6 +460,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       /* HACK: Specific prop drivers workarounds for Adreno and Mali GPUs */
       
       if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
+         pdevice->wsi_device.use_fence_for_implicit_present = true;
          if (strstr(engine_name, "DXVK")) {
             WRAPPER_LOG(info, "Disabling VK_EXT_line_rasterization");
             pdevice->vk.supported_extensions.EXT_line_rasterization = false;	

@@ -1664,7 +1664,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
          }
 #endif
 
-         if (!has_signal_dma_buf) {
+         if (!has_signal_dma_buf && !wsi->use_fence_for_implicit_present) {
             /* If we don't have dma-buf signaling, signal the memory object by
             * chaining wsi_memory_signal_submit_info into VkSubmitInfo.
             */
@@ -1699,9 +1699,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 #endif
       }
 
-      if (wsi->sw || wsi->forcesync)
-	      wsi->WaitForFences(device, 1, &swapchain->fences[image_index],
-				 true, ~0ull);
+      /* A non-Mesa ICD cannot consume the private memory-signal struct.
+       * Complete the fallback submit before handing its image to WSI. */
+      if (wsi->sw || wsi->forcesync ||
+          (wsi->use_fence_for_implicit_present && !explicit_sync && !has_signal_dma_buf)) {
+         result = wsi->WaitForFences(device, 1, &fence, true, UINT64_MAX);
+         if (result != VK_SUCCESS)
+            goto fail_present;
+      }
 
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)
