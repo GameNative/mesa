@@ -74,6 +74,7 @@ static PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger;
 static PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger;
 VkDebugUtilsMessengerEXT debugUtilsMessenger;
 static struct vk_instance_extension_table *supported_instance_extensions;
+static struct vk_instance_extension_table backend_instance_extensions;
 
 bool has_intercepted_layer_paths = false;
 
@@ -272,6 +273,7 @@ static VkResult wrapper_vulkan_init()
       if (idx >= VK_INSTANCE_EXTENSION_COUNT)
          continue;
 
+      backend_instance_extensions.extensions[idx] = true;
       supported_instance_extensions->extensions[idx] = true;
    }
 
@@ -310,23 +312,13 @@ wrapper_EnumerateInstanceExtensionProperties(const char* pLayerName,
 }
 
 static inline void
-set_wrapper_required_extensions(const struct vk_instance *instance,
-                                uint32_t *enable_extension_count,
-                                const char **enable_extensions)
+set_wrapper_required_extensions(struct vk_instance_extension_table *enabled)
 {
-   uint32_t count = *enable_extension_count;
-#define REQUIRED_EXTENSION(name) \
-   assert (count < VK_INSTANCE_EXTENSION_COUNT); \
-   if (supported_instance_extensions->name) { \
-      enable_extensions[count++] = "VK_" #name; \
-   }
-   REQUIRED_EXTENSION(KHR_get_physical_device_properties2);
-   REQUIRED_EXTENSION(KHR_surface);
-   REQUIRED_EXTENSION(KHR_external_fence_capabilities);
-   REQUIRED_EXTENSION(KHR_external_memory_capabilities);
-   REQUIRED_EXTENSION(KHR_external_semaphore_capabilities);
-#undef REQUIRED_EXTENSION
-   *enable_extension_count = count;
+   enabled->KHR_get_physical_device_properties2 = true;
+   enabled->KHR_surface = true;
+   enabled->KHR_external_fence_capabilities = true;
+   enabled->KHR_external_memory_capabilities = true;
+   enabled->KHR_external_semaphore_capabilities = true;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -369,20 +361,17 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = enumerate_physical_device;
    instance->vk.physical_devices.destroy = destroy_physical_device;
 
-   for (int idx = 0; idx < pCreateInfo->enabledExtensionCount; idx++) {
-      if (wrapper_instance_extensions.extensions[idx])
-         continue;
+   struct vk_instance_extension_table enabled = {0};
+   for (unsigned idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++)
+      enabled.extensions[idx] = instance->vk.enabled_extensions.extensions[idx] &&
+                                !wrapper_instance_extensions.extensions[idx];
 
-      if (!instance->vk.enabled_extensions.extensions[idx])
-         continue;
-
-      wrapper_enable_extensions[wrapper_enable_extension_count++] =
-         vk_instance_extensions[idx].extensionName;
+   set_wrapper_required_extensions(&enabled);
+   for (unsigned idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++) {
+      if (enabled.extensions[idx] && backend_instance_extensions.extensions[idx])
+         wrapper_enable_extensions[wrapper_enable_extension_count++] =
+            vk_instance_extensions[idx].extensionName;
    }
-
-   set_wrapper_required_extensions(&instance->vk,
-                                   &wrapper_enable_extension_count,
-                                   wrapper_enable_extensions);
 
    if (wrapper_create_info.pApplicationInfo) {
       wrapper_application_info = *wrapper_create_info.pApplicationInfo;
