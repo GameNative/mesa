@@ -136,6 +136,7 @@ static void *get_vulkan_handle()
    }
 
    if (hooks && path && (stat(path, &sb) == 0)) {
+      fprintf(stderr, "[wrapper-probe:%d] opening custom Vulkan backend\n", getpid());
       char *temp;
       asprintf(&temp, "%s%s", path, "temp");
       mkdir(temp, S_IRWXU | S_IRWXG);
@@ -146,8 +147,10 @@ static void *get_vulkan_handle()
          
       return  adrenotools_open_libvulkan(RTLD_NOW, flags, temp, hooks, path, name, redirect_dir, NULL);
    }
-   else
+   else {
+      fprintf(stderr, "[wrapper-probe:%d] opening system Vulkan backend\n", getpid());
       return dlopen(DEFAULT_VULKAN_PATH, RTLD_NOW | RTLD_LOCAL);
+   }
 }
 
 
@@ -170,7 +173,9 @@ static bool vulkan_library_init()
          dlsym(vulkan_library_handle, "vkEnumerateInstanceLayerProperties");
    }
    else {
-      fprintf(stderr, "%s", dlerror());
+      const char *error = dlerror();
+      fprintf(stderr, "[wrapper-probe:%d] backend open failed: %s\n",
+              getpid(), error ? error : "no linker error");
    }
 
    return vulkan_library_handle ? true : false;
@@ -189,6 +194,8 @@ static VkResult wrapper_vulkan_init()
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    result = enumerate_instance_extension_properties(NULL, &prop_count, props);
+   fprintf(stderr, "[wrapper-probe:%d] backend extension enumeration: result=%d count=%u\n",
+           getpid(), result, result == VK_SUCCESS ? prop_count : 0);
    if (result != VK_SUCCESS)
       return result;
 
@@ -213,6 +220,9 @@ static VkResult wrapper_vulkan_init()
    }
 
    supported_instance_extensions->EXT_debug_utils = false;
+   fprintf(stderr, "[wrapper-probe:%d] backend external capability extensions: memory=%d semaphore=%d\n",
+           getpid(), supported_instance_extensions->KHR_external_memory_capabilities,
+           supported_instance_extensions->KHR_external_semaphore_capabilities);
 
    return VK_SUCCESS;
 }
@@ -401,6 +411,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    result = create_instance(&wrapper_create_info, pAllocator,
                             &instance->dispatch_handle);
+   fprintf(stderr, "[wrapper-probe:%d] backend instance creation: result=%d\n", getpid(), result);
    if (result != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed driver createInstance, res %d", result);
       vk_instance_finish(&instance->vk);

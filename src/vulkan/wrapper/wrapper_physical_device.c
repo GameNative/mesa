@@ -263,6 +263,8 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
 
    result = instance->dispatch_table.EnumeratePhysicalDevices(
       instance->dispatch_handle, &physical_device_count, NULL);
+   fprintf(stderr, "[wrapper-probe:%d] backend GPU enumeration: result=%d count=%u\n",
+           getpid(), result, result == VK_SUCCESS ? physical_device_count : 0);
 
    if (result != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to retrieve physical devices count, res %d", result);
