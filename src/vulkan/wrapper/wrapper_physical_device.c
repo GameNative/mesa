@@ -1,5 +1,6 @@
 #include <math.h>
 #include <fcntl.h>
+#include <link.h>
 
 #include "wrapper_private.h"
 #include "wrapper_bcdec.h"
@@ -250,6 +251,21 @@ wrapper_probe_native_bcn(struct wrapper_physical_device *pdevice)
    wrapper_diag_append("[BCN] optimal tiling features: %s\n", features);
 }
 
+static int
+log_vulkan_module(struct dl_phdr_info *info, size_t size, void *data)
+{
+   (void)size;
+   const char *custom = data;
+   if (!info->dlpi_name)
+      return 0;
+   const char *slash = strrchr(info->dlpi_name, '/');
+   const char *name = slash ? slash + 1 : info->dlpi_name;
+   if (strstr(name, "vulkan") || (custom && !strcmp(name, custom)))
+      fprintf(stderr, "[wrapper-probe:%d] mapped Vulkan module: %s%s\n",
+              getpid(), name, custom && !strcmp(name, custom) ? " (selected)" : "");
+   return 0;
+}
+
 VkResult enumerate_physical_device(struct vk_instance *_instance)
 {
    struct wrapper_instance *instance = (struct wrapper_instance *)_instance;
@@ -265,6 +281,8 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       instance->dispatch_handle, &physical_device_count, NULL);
    fprintf(stderr, "[wrapper-probe:%d] backend GPU enumeration: result=%d count=%u\n",
            getpid(), result, result == VK_SUCCESS ? physical_device_count : 0);
+   if (result == VK_SUCCESS && physical_device_count == 0)
+      dl_iterate_phdr(log_vulkan_module, getenv("ADRENOTOOLS_DRIVER_NAME"));
 
    if (result != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to retrieve physical devices count, res %d", result);
