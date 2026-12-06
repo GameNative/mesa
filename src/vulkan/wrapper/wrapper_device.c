@@ -136,7 +136,8 @@ wrapper_append_required_extensions(const struct wrapper_device *device,
                                   uint32_t *count,
                                   const char **exts) {
 #define REQUIRED_EXTENSION(name) \
-   if (device->physical->vk.supported_extensions.name) { \
+   if (device->physical->vk.supported_extensions.name && \
+       device->physical->base_supported_extensions.name) { \
       exts[(*count)++] = "VK_" #name; \
    }
    
