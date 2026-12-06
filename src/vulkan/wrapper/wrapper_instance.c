@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <hardware/hwvulkan.h>
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
@@ -154,6 +155,60 @@ static void *get_vulkan_handle()
 }
 
 
+/* Some Android loaders return only stub extensions even with a Turnip HAL
+ * selected. Use that selected HAL directly rather than inventing extensions. */
+static void
+try_selected_turnip_hal(void)
+{
+   const char *dir = getenv("ADRENOTOOLS_DRIVER_PATH");
+   const char *name = getenv("ADRENOTOOLS_DRIVER_NAME");
+   if (!dir || !*dir || !name || strcmp(name, "vulkan.ad07xx.so") ||
+       WRAPPER_LOG_LEVEL(validation) || WRAPPER_LOG_LEVEL(apidump))
+      return;
+
+   VkExtensionProperties props[VK_INSTANCE_EXTENSION_COUNT];
+   uint32_t count = ARRAY_SIZE(props);
+   if (!enumerate_instance_extension_properties ||
+       enumerate_instance_extension_properties(NULL, &count, props) != VK_SUCCESS)
+      return;
+   for (uint32_t i = 0; i < count; i++)
+      if (!strcmp(props[i].extensionName, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
+         return;
+
+   char *filename;
+   if (asprintf(&filename, "%s/%s", dir, name) < 0)
+      return;
+   void *handle = dlopen(filename, RTLD_NOW | RTLD_LOCAL);
+   free(filename);
+   if (!handle) {
+      fprintf(stderr, "[wrapper] selected Turnip HAL could not open: %s\n", dlerror());
+      return;
+   }
+
+   hw_module_t *module = dlsym(handle, HAL_MODULE_INFO_SYM_AS_STR);
+   hw_device_t *device = NULL;
+   if (!module || module->tag != HARDWARE_MODULE_TAG || !module->id ||
+       strcmp(module->id, HWVULKAN_HARDWARE_MODULE_ID) ||
+       !module->methods || !module->methods->open ||
+       module->methods->open(module, HWVULKAN_DEVICE_0, &device) || !device) {
+      dlclose(handle);
+      return;
+   }
+
+   hwvulkan_device_t *hal = (hwvulkan_device_t *)device;
+   PFN_vkEnumerateInstanceVersion version = hal->GetInstanceProcAddr ?
+      (PFN_vkEnumerateInstanceVersion)hal->GetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion") : NULL;
+   if (!version || !hal->CreateInstance || !hal->EnumerateInstanceExtensionProperties)
+      return;
+
+   /* Android Vulkan HAL devices and their libraries live for the process. */
+   get_instance_proc_addr = hal->GetInstanceProcAddr;
+   create_instance = hal->CreateInstance;
+   enumerate_instance_version = version;
+   enumerate_instance_extension_properties = hal->EnumerateInstanceExtensionProperties;
+   fprintf(stderr, "[wrapper] using selected Turnip HAL directly\n");
+}
+
 static bool vulkan_library_init()
 {
    if (vulkan_library_handle)
@@ -171,6 +226,7 @@ static bool vulkan_library_init()
          dlsym(vulkan_library_handle, "vkEnumerateInstanceExtensionProperties");
       enumerate_instance_layer_properties =
          dlsym(vulkan_library_handle, "vkEnumerateInstanceLayerProperties");
+      try_selected_turnip_hal();
    }
    else {
       const char *error = dlerror();
