@@ -1,4 +1,5 @@
 #include <sys/stat.h>
+#include <hardware/hwvulkan.h>
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
@@ -73,6 +74,7 @@ static PFN_vkCreateDebugUtilsMessengerEXT create_debug_utils_messenger;
 static PFN_vkDestroyDebugUtilsMessengerEXT destroy_debug_utils_messenger;
 VkDebugUtilsMessengerEXT debugUtilsMessenger;
 static struct vk_instance_extension_table *supported_instance_extensions;
+static struct vk_instance_extension_table backend_instance_extensions;
 
 bool has_intercepted_layer_paths = false;
 
@@ -136,6 +138,7 @@ static void *get_vulkan_handle()
    }
 
    if (hooks && path && (stat(path, &sb) == 0)) {
+      fprintf(stderr, "[wrapper-probe:%d] opening custom Vulkan backend\n", getpid());
       char *temp;
       asprintf(&temp, "%s%s", path, "temp");
       mkdir(temp, S_IRWXU | S_IRWXG);
@@ -146,10 +149,66 @@ static void *get_vulkan_handle()
          
       return  adrenotools_open_libvulkan(RTLD_NOW, flags, temp, hooks, path, name, redirect_dir, NULL);
    }
-   else
+   else {
+      fprintf(stderr, "[wrapper-probe:%d] opening system Vulkan backend\n", getpid());
       return dlopen(DEFAULT_VULKAN_PATH, RTLD_NOW | RTLD_LOCAL);
+   }
 }
 
+
+/* Some Android loaders return only stub extensions even with a Turnip HAL
+ * selected. Use that selected HAL directly rather than inventing extensions. */
+static void
+try_selected_turnip_hal(void)
+{
+   const char *dir = getenv("ADRENOTOOLS_DRIVER_PATH");
+   const char *name = getenv("ADRENOTOOLS_DRIVER_NAME");
+   if (!dir || !*dir || !name || strcmp(name, "vulkan.ad07xx.so") ||
+       WRAPPER_LOG_LEVEL(validation) || WRAPPER_LOG_LEVEL(apidump))
+      return;
+
+   VkExtensionProperties props[VK_INSTANCE_EXTENSION_COUNT];
+   uint32_t count = ARRAY_SIZE(props);
+   if (!enumerate_instance_extension_properties ||
+       enumerate_instance_extension_properties(NULL, &count, props) != VK_SUCCESS)
+      return;
+   for (uint32_t i = 0; i < count; i++)
+      if (!strcmp(props[i].extensionName, VK_KHR_EXTERNAL_MEMORY_CAPABILITIES_EXTENSION_NAME))
+         return;
+
+   char *filename;
+   if (asprintf(&filename, "%s/%s", dir, name) < 0)
+      return;
+   void *handle = dlopen(filename, RTLD_NOW | RTLD_LOCAL);
+   free(filename);
+   if (!handle) {
+      fprintf(stderr, "[wrapper] selected Turnip HAL could not open: %s\n", dlerror());
+      return;
+   }
+
+   hw_module_t *module = dlsym(handle, HAL_MODULE_INFO_SYM_AS_STR);
+   hw_device_t *device = NULL;
+   if (!module || module->tag != HARDWARE_MODULE_TAG || !module->id ||
+       strcmp(module->id, HWVULKAN_HARDWARE_MODULE_ID) ||
+       !module->methods || !module->methods->open ||
+       module->methods->open(module, HWVULKAN_DEVICE_0, &device) || !device) {
+      dlclose(handle);
+      return;
+   }
+
+   hwvulkan_device_t *hal = (hwvulkan_device_t *)device;
+   PFN_vkEnumerateInstanceVersion version = hal->GetInstanceProcAddr ?
+      (PFN_vkEnumerateInstanceVersion)hal->GetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion") : NULL;
+   if (!version || !hal->CreateInstance || !hal->EnumerateInstanceExtensionProperties)
+      return;
+
+   /* Android Vulkan HAL devices and their libraries live for the process. */
+   get_instance_proc_addr = hal->GetInstanceProcAddr;
+   create_instance = hal->CreateInstance;
+   enumerate_instance_version = version;
+   enumerate_instance_extension_properties = hal->EnumerateInstanceExtensionProperties;
+   fprintf(stderr, "[wrapper] using selected Turnip HAL directly\n");
+}
 
 static bool vulkan_library_init()
 {
@@ -168,9 +227,12 @@ static bool vulkan_library_init()
          dlsym(vulkan_library_handle, "vkEnumerateInstanceExtensionProperties");
       enumerate_instance_layer_properties =
          dlsym(vulkan_library_handle, "vkEnumerateInstanceLayerProperties");
+      try_selected_turnip_hal();
    }
    else {
-      fprintf(stderr, "%s", dlerror());
+      const char *error = dlerror();
+      fprintf(stderr, "[wrapper-probe:%d] backend open failed: %s\n",
+              getpid(), error ? error : "no linker error");
    }
 
    return vulkan_library_handle ? true : false;
@@ -189,6 +251,8 @@ static VkResult wrapper_vulkan_init()
       return VK_ERROR_INCOMPATIBLE_DRIVER;
 
    result = enumerate_instance_extension_properties(NULL, &prop_count, props);
+   fprintf(stderr, "[wrapper-probe:%d] backend extension enumeration: result=%d count=%u\n",
+           getpid(), result, result == VK_SUCCESS ? prop_count : 0);
    if (result != VK_SUCCESS)
       return result;
 
@@ -209,10 +273,14 @@ static VkResult wrapper_vulkan_init()
       if (idx >= VK_INSTANCE_EXTENSION_COUNT)
          continue;
 
+      backend_instance_extensions.extensions[idx] = true;
       supported_instance_extensions->extensions[idx] = true;
    }
 
    supported_instance_extensions->EXT_debug_utils = false;
+   fprintf(stderr, "[wrapper-probe:%d] backend external capability extensions: memory=%d semaphore=%d\n",
+           getpid(), supported_instance_extensions->KHR_external_memory_capabilities,
+           supported_instance_extensions->KHR_external_semaphore_capabilities);
 
    return VK_SUCCESS;
 }
@@ -244,23 +312,13 @@ wrapper_EnumerateInstanceExtensionProperties(const char* pLayerName,
 }
 
 static inline void
-set_wrapper_required_extensions(const struct vk_instance *instance,
-                                uint32_t *enable_extension_count,
-                                const char **enable_extensions)
+set_wrapper_required_extensions(struct vk_instance_extension_table *enabled)
 {
-   uint32_t count = *enable_extension_count;
-#define REQUIRED_EXTENSION(name) \
-   assert (count < VK_INSTANCE_EXTENSION_COUNT); \
-   if (supported_instance_extensions->name) { \
-      enable_extensions[count++] = "VK_" #name; \
-   }
-   REQUIRED_EXTENSION(KHR_get_physical_device_properties2);
-   REQUIRED_EXTENSION(KHR_surface);
-   REQUIRED_EXTENSION(KHR_external_fence_capabilities);
-   REQUIRED_EXTENSION(KHR_external_memory_capabilities);
-   REQUIRED_EXTENSION(KHR_external_semaphore_capabilities);
-#undef REQUIRED_EXTENSION
-   *enable_extension_count = count;
+   enabled->KHR_get_physical_device_properties2 = true;
+   enabled->KHR_surface = true;
+   enabled->KHR_external_fence_capabilities = true;
+   enabled->KHR_external_memory_capabilities = true;
+   enabled->KHR_external_semaphore_capabilities = true;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -303,20 +361,17 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = enumerate_physical_device;
    instance->vk.physical_devices.destroy = destroy_physical_device;
 
-   for (int idx = 0; idx < pCreateInfo->enabledExtensionCount; idx++) {
-      if (wrapper_instance_extensions.extensions[idx])
-         continue;
+   struct vk_instance_extension_table enabled = {0};
+   for (unsigned idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++)
+      enabled.extensions[idx] = instance->vk.enabled_extensions.extensions[idx] &&
+                                !wrapper_instance_extensions.extensions[idx];
 
-      if (!instance->vk.enabled_extensions.extensions[idx])
-         continue;
-
-      wrapper_enable_extensions[wrapper_enable_extension_count++] =
-         vk_instance_extensions[idx].extensionName;
+   set_wrapper_required_extensions(&enabled);
+   for (unsigned idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++) {
+      if (enabled.extensions[idx] && backend_instance_extensions.extensions[idx])
+         wrapper_enable_extensions[wrapper_enable_extension_count++] =
+            vk_instance_extensions[idx].extensionName;
    }
-
-   set_wrapper_required_extensions(&instance->vk,
-                                   &wrapper_enable_extension_count,
-                                   wrapper_enable_extensions);
 
    if (wrapper_create_info.pApplicationInfo) {
       wrapper_application_info = *wrapper_create_info.pApplicationInfo;
@@ -401,6 +456,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
 
    result = create_instance(&wrapper_create_info, pAllocator,
                             &instance->dispatch_handle);
+   fprintf(stderr, "[wrapper-probe:%d] backend instance creation: result=%d\n", getpid(), result);
    if (result != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed driver createInstance, res %d", result);
       vk_instance_finish(&instance->vk);
