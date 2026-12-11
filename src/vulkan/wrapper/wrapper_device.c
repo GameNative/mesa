@@ -1602,15 +1602,6 @@ if (pdf2 && pdf2->features.f) { \
    if (device->fold_sets)
       wrapper_fold_init(device);
 
-   device->emulate_push_constants = physical_device->emulate_push_constants;
-   if (device->emulate_push_constants) {
-      wrapper_push_ubo_init(device);
-      if (device->emulate_push_constants)
-         WRAPPER_LOG(info, "Emulating push constants past the driver's %u bytes: those layouts "
-                     "read them from a uniform buffer in set 0 (descriptor buffers hidden)",
-                     physical_device->properties2.properties.limits.maxPushConstantsSize);
-   }
-
    device->emulate_dynamic_stride = device->emulate_eds ||
       debug_get_bool_option("WRAPPER_EMULATE_DYNAMIC_STRIDE",
       physical_device->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
@@ -1774,6 +1765,16 @@ if (pdf2 && pdf2->features.f) { \
    wrapper_crash_handler_install((const void *)device->dispatch_table.CreateGraphicsPipelines);
    if (physical_device->emulate_vulkan13)
       wrapper_lower_missing_commands(device);
+
+   /* Creates its set layout through the driver, so only after the load. */
+   device->emulate_push_constants = physical_device->emulate_push_constants;
+   if (device->emulate_push_constants) {
+      wrapper_push_ubo_init(device);
+      if (device->emulate_push_constants)
+         WRAPPER_LOG(info, "Emulating push constants past the driver's %u bytes: those layouts "
+                     "read them from a uniform buffer in set 0 (descriptor buffers hidden)",
+                     physical_device->properties2.properties.limits.maxPushConstantsSize);
+   }
 
    if (emulate_query_reset) {
       result = wrapper_query_reset_init(device);
