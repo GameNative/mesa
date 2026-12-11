@@ -5511,8 +5511,9 @@ wrapper_DestroyPipeline(VkDevice _device, VkPipeline pipeline,
    }
 }
 
+/* Returns from the draw or dispatch when its push constants cannot be bound. */
 #define WRAPPER_PC_FLUSH(wcb, bp) \
-   do { if ((wcb)->pc_layout[bp]) wrapper_push_ubo_flush(wcb, bp); } while (0)
+   do { if ((wcb)->pc_layout[bp] && !wrapper_push_ubo_flush(wcb, bp)) return; } while (0)
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
@@ -5742,7 +5743,7 @@ wrapper_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    /* Both of these walk the device's whole command-buffer list under its lock,
     * so do it only when something can have put objects there. */
-   if (device->emulate_push_descriptor ||
+   if (device->emulate_push_descriptor || device->emulate_push_constants ||
        device->physical->emulate_imageless_framebuffer ||
        device->physical->emulate_vulkan13 ||
        device->physical->emulate_bcn > 1) {
@@ -5754,6 +5755,8 @@ wrapper_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
             wrapper_bcn_transients_free(wcb);
             if (device->emulate_push_descriptor)
                wrapper_push_pool_reset_all(wcb);
+            if (device->emulate_push_constants)
+               wrapper_push_ubo_reset(wcb);
          }
       }
       simple_mtx_unlock(&device->resource_mutex);

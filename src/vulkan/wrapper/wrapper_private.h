@@ -140,6 +140,8 @@ struct wrapper_device {
    struct hash_table_u64 *pc_layout_table;
    struct hash_table_u64 *pc_pipeline_table;
    VkDescriptorSetLayout pc_set_layout;
+   struct wrapper_pc_chunk **pc_free;    /* upload chunks no command buffer holds */
+   uint32_t pc_free_count;
 
    /* VK_KHR_push_descriptor emulation (for drivers lacking it, e.g. Mali r44).
     * Enabled when the app uses push descriptors and either the base driver
@@ -392,10 +394,9 @@ struct wrapper_command_buffer {
    uint8_t pc_current;
    VkDescriptorSet pc_set;
    uint32_t pc_offset;
-   struct wrapper_pc_chunk *pc_chunks;
+   struct wrapper_pc_chunk **pc_chunks;  /* taken from the device, in use */
    uint32_t pc_chunk_count;
-   uint32_t pc_chunk;
-   uint32_t pc_used;
+   uint32_t pc_used;                     /* bytes used in the last chunk */
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -553,7 +554,7 @@ bool wrapper_push_ubo_push(struct wrapper_command_buffer *wcb, VkPipelineLayout 
                            uint32_t offset, uint32_t size, const void *values);
 bool wrapper_push_ubo_bind_sets(struct wrapper_command_buffer *wcb, int bind_point,
                                 VkPipelineLayout layout);
-void wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point);
+bool wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point);
 void wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb);
 void wrapper_push_ubo_free(struct wrapper_command_buffer *wcb);
 

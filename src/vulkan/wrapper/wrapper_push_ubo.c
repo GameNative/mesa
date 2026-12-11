@@ -26,7 +26,9 @@
 #include "util/u_math.h"
 
 #define PC_SIZE 256
-#define PC_CHUNK_SIZE (64 * 1024)
+#define PC_CHUNK_SIZE (256 * 1024)
+/* Free chunks the device keeps for reuse past what is in use. */
+#define PC_FREE_MAX 16
 
 struct wrapper_pc_chunk {
    VkBuffer buffer;
@@ -64,11 +66,18 @@ wrapper_push_ubo_init(struct wrapper_device *device)
    device->pc_pipeline_table = _mesa_hash_table_u64_create(NULL);
 }
 
+static void pc_chunk_destroy(struct wrapper_device *device, struct wrapper_pc_chunk *c);
+
 void
 wrapper_push_ubo_finish(struct wrapper_device *device)
 {
    if (!device->pc_layout_table)
       return;
+   for (uint32_t i = 0; i < device->pc_free_count; i++) {
+      pc_chunk_destroy(device, device->pc_free[i]);
+      free(device->pc_free[i]);
+   }
+   free(device->pc_free);
    device->dispatch_table.DestroyDescriptorSetLayout(device->dispatch_handle,
                                                      device->pc_set_layout, NULL);
    _mesa_hash_table_u64_destroy(device->pc_layout_table);
@@ -353,6 +362,55 @@ fail:
    return false;
 }
 
+/* A free chunk from the device, or a new one. */
+static struct wrapper_pc_chunk *
+pc_chunk_get(struct wrapper_device *device)
+{
+   struct wrapper_pc_chunk *c = NULL;
+   simple_mtx_lock(&device->pc_mutex);
+   if (device->pc_free_count)
+      c = device->pc_free[--device->pc_free_count];
+   simple_mtx_unlock(&device->pc_mutex);
+   if (c)
+      return c;
+   c = malloc(sizeof(*c));
+   if (c && !pc_chunk_create(device, c)) {
+      free(c);
+      c = NULL;
+   }
+   return c;
+}
+
+/* Gives the chunks of a command buffer that is not pending back to the
+ * device. Only what is past PC_FREE_MAX is freed, so a steady stream of
+ * command buffers reuses the same chunks. */
+static void
+pc_chunks_release(struct wrapper_command_buffer *wcb)
+{
+   struct wrapper_device *device = wcb->device;
+   if (!wcb->pc_chunk_count)
+      return;
+   uint32_t kept = 0;
+   simple_mtx_lock(&device->pc_mutex);
+   uint32_t room = device->pc_free_count < PC_FREE_MAX ? PC_FREE_MAX - device->pc_free_count : 0;
+   if (room) {
+      struct wrapper_pc_chunk **list =
+         realloc(device->pc_free, PC_FREE_MAX * sizeof(*list));
+      if (list) {
+         device->pc_free = list;
+         kept = MIN2(room, wcb->pc_chunk_count);
+         memcpy(&list[device->pc_free_count], wcb->pc_chunks, kept * sizeof(*list));
+         device->pc_free_count += kept;
+      }
+   }
+   simple_mtx_unlock(&device->pc_mutex);
+   for (uint32_t i = kept; i < wcb->pc_chunk_count; i++) {
+      pc_chunk_destroy(device, wcb->pc_chunks[i]);
+      free(wcb->pc_chunks[i]);
+   }
+   wcb->pc_chunk_count = 0;
+}
+
 static bool
 pc_alloc(struct wrapper_command_buffer *wcb, VkDescriptorSet *set, uint32_t *offset,
          uint8_t **ptr)
@@ -361,23 +419,19 @@ pc_alloc(struct wrapper_command_buffer *wcb, VkDescriptorSet *set, uint32_t *off
    uint32_t align = MAX2(device->physical->properties2.properties.limits.minUniformBufferOffsetAlignment, 1);
    uint32_t stride = align_uintptr(PC_SIZE, align);
 
-   if (wcb->pc_chunk >= wcb->pc_chunk_count || wcb->pc_used + stride > PC_CHUNK_SIZE) {
-      if (wcb->pc_chunk < wcb->pc_chunk_count) {
-         wcb->pc_chunk++;
-         wcb->pc_used = 0;
-      }
-      if (wcb->pc_chunk == wcb->pc_chunk_count) {
-         struct wrapper_pc_chunk *chunks =
-            realloc(wcb->pc_chunks, (wcb->pc_chunk_count + 1) * sizeof(*chunks));
-         if (!chunks)
-            return false;
-         wcb->pc_chunks = chunks;
-         if (!pc_chunk_create(device, &chunks[wcb->pc_chunk_count]))
-            return false;
-         wcb->pc_chunk_count++;
-      }
+   if (!wcb->pc_chunk_count || wcb->pc_used + stride > PC_CHUNK_SIZE) {
+      struct wrapper_pc_chunk **chunks =
+         realloc(wcb->pc_chunks, (wcb->pc_chunk_count + 1) * sizeof(*chunks));
+      if (!chunks)
+         return false;
+      wcb->pc_chunks = chunks;
+      struct wrapper_pc_chunk *c = pc_chunk_get(device);
+      if (!c)
+         return false;
+      chunks[wcb->pc_chunk_count++] = c;
+      wcb->pc_used = 0;
    }
-   struct wrapper_pc_chunk *c = &wcb->pc_chunks[wcb->pc_chunk];
+   struct wrapper_pc_chunk *c = wcb->pc_chunks[wcb->pc_chunk_count - 1];
    *set = c->set;
    *offset = wcb->pc_used;
    *ptr = c->map + wcb->pc_used;
@@ -385,36 +439,44 @@ pc_alloc(struct wrapper_command_buffer *wcb, VkDescriptorSet *set, uint32_t *off
    return true;
 }
 
+/* Uploads the push constants if they changed. On failure the previous upload,
+ * if any, stays in wcb->pc_set. */
 static bool
 pc_upload(struct wrapper_command_buffer *wcb)
 {
    if (!wcb->pc_dirty && wcb->pc_set)
       return true;
    uint8_t *ptr;
-   if (!pc_alloc(wcb, &wcb->pc_set, &wcb->pc_offset, &ptr)) {
+   VkDescriptorSet set;
+   uint32_t offset;
+   if (!pc_alloc(wcb, &set, &offset, &ptr)) {
       static bool logged;
       if (!logged) {
          logged = true;
-         WRAPPER_LOG(error, "Push constants: out of upload memory, draws keep old data");
+         WRAPPER_LOG(error, "Push constants: out of upload memory, draws keep the previous "
+                     "values or are skipped when there are none");
       }
-      wcb->pc_set = VK_NULL_HANDLE;
       return false;
    }
    memcpy(ptr, wcb->pc_data, PC_SIZE);
+   wcb->pc_set = set;
+   wcb->pc_offset = offset;
    wcb->pc_dirty = false;
    wcb->pc_current = 0;
    return true;
 }
 
-static void
+/* Binds the latest upload as set 0. False when there has been none. */
+static bool
 pc_bind_set0(struct wrapper_command_buffer *wcb, unsigned bind_point, VkPipelineLayout layout)
 {
-   if (!pc_upload(wcb))
-      return;
+   if (!pc_upload(wcb) && !wcb->pc_set)
+      return false;
    wcb->device->dispatch_table.CmdBindDescriptorSets(wcb->dispatch_handle,
       (VkPipelineBindPoint)bind_point, layout, 0, 1, &wcb->pc_set, 1, &wcb->pc_offset);
    wcb->pc_owned |= 1u << bind_point;
    wcb->pc_current |= 1u << bind_point;
+   return true;
 }
 
 /* Called before the application binds or pushes descriptor sets with
@@ -435,36 +497,44 @@ wrapper_push_ubo_bind_sets(struct wrapper_command_buffer *wcb, int bind_point,
    return emulated;
 }
 
-void
+/* Before a draw or dispatch with an emulated layout. False when set 0 has
+ * no valid binding, and the draw must be skipped. */
+bool
 wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point)
 {
    VkPipelineLayout layout = wcb->pc_layout[bind_point];
    uint8_t bit = 1u << bind_point;
-   if (!layout || !pc_upload(wcb))
-      return;
-   if (!(wcb->pc_owned & wcb->pc_current & bit))
-      pc_bind_set0(wcb, bind_point, layout);
+   if (!layout)
+      return true;
+   bool uploaded = pc_upload(wcb);
+   if ((wcb->pc_owned & wcb->pc_current & bit) ||
+       ((uploaded || wcb->pc_set) && pc_bind_set0(wcb, bind_point, layout)))
+      return true;
+   static bool logged;
+   if (!logged) {
+      logged = true;
+      WRAPPER_LOG(error, "Push constants: no upload to bind, skipping the draw");
+   }
+   return false;
 }
 
+/* The command buffer is not pending: its chunks can go to other ones. */
 void
 wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb)
 {
+   pc_chunks_release(wcb);
    wcb->pc_layout[0] = wcb->pc_layout[1] = VK_NULL_HANDLE;
    wcb->pc_set = VK_NULL_HANDLE;
    wcb->pc_dirty = true;
    wcb->pc_owned = 0;
    wcb->pc_current = 0;
-   wcb->pc_chunk = 0;
    wcb->pc_used = 0;
 }
 
 void
 wrapper_push_ubo_free(struct wrapper_command_buffer *wcb)
 {
-   for (uint32_t i = 0; i < wcb->pc_chunk_count; i++)
-      pc_chunk_destroy(wcb->device, &wcb->pc_chunks[i]);
+   wrapper_push_ubo_reset(wcb);
    free(wcb->pc_chunks);
    wcb->pc_chunks = NULL;
-   wcb->pc_chunk_count = 0;
-   wrapper_push_ubo_reset(wcb);
 }
