@@ -4714,6 +4714,13 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
       for (uint32_t i = 0; i < createInfoCount; i++) {
          const VkPipelineRenderingCreateInfo *rendering =
             wrapper_find_pipeline_rendering_info(pCreateInfos[i].pNext);
+         /* A missing rendering info means no attachments (DXVK 3 sends none
+          * with rasterizer discard); the driver still needs a render pass. */
+         static const VkPipelineRenderingCreateInfo no_attachments = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+         };
+         if (!rendering && wrapper_has_pre_rasterization_state(&pCreateInfos[i]))
+            rendering = &no_attachments;
          if (!rendering || pCreateInfos[i].renderPass != VK_NULL_HANDLE)
             continue;
          VkSampleCountFlagBits samples = pCreateInfos[i].pMultisampleState
