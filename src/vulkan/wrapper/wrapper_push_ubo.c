@@ -8,9 +8,14 @@
  * new push constant data uploads the 256 bytes to a per-command-buffer host
  * buffer and binds it with a dynamic offset.
  *
- * The extra set sits at index 0 so binding it never disturbs the
- * application's sets: all emulated layouts share the same set 0 layout and no
- * push constant ranges, so they are compatible for set 0. */
+ * All emulated layouts share the set 0 layout and have no push constant
+ * ranges, so they are compatible for set 0: rebinding set 0 over a set 0
+ * bound with any emulated layout disturbs nothing. Binding it over a set 0
+ * bound with a native layout disturbs every higher set, so set 0 is bound
+ * before the application binds or pushes sets with an emulated layout, and
+ * only rebound later while it is still ours. Uniform block member offsets
+ * are the push constant ones, which needs scalarBlockLayout or
+ * uniformBufferStandardLayout; DXVK enables both. */
 
 #include <string.h>
 
@@ -253,7 +258,6 @@ wrapper_push_ubo_bind_pipeline(struct wrapper_command_buffer *wcb,
    void *layout = _mesa_hash_table_u64_search(device->pc_pipeline_table, (uint64_t)pipeline);
    simple_mtx_unlock(&device->pc_mutex);
    wcb->pc_layout[bind_point] = (VkPipelineLayout)(uintptr_t)layout;
-   wcb->pc_rebind |= 1u << bind_point;
 }
 
 bool
@@ -262,7 +266,7 @@ wrapper_push_ubo_push(struct wrapper_command_buffer *wcb, VkPipelineLayout layou
 {
    if (offset < PC_SIZE)
       memcpy(&wcb->pc_data[offset], values, MIN2(size, PC_SIZE - offset));
-   wcb->pc_dirty = 3;
+   wcb->pc_dirty = true;
    return wrapper_push_ubo_layout(wcb->device, layout);
 }
 
@@ -381,43 +385,75 @@ pc_alloc(struct wrapper_command_buffer *wcb, VkDescriptorSet *set, uint32_t *off
    return true;
 }
 
+static bool
+pc_upload(struct wrapper_command_buffer *wcb)
+{
+   if (!wcb->pc_dirty && wcb->pc_set)
+      return true;
+   uint8_t *ptr;
+   if (!pc_alloc(wcb, &wcb->pc_set, &wcb->pc_offset, &ptr)) {
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         WRAPPER_LOG(error, "Push constants: out of upload memory, draws keep old data");
+      }
+      wcb->pc_set = VK_NULL_HANDLE;
+      return false;
+   }
+   memcpy(ptr, wcb->pc_data, PC_SIZE);
+   wcb->pc_dirty = false;
+   wcb->pc_current = 0;
+   return true;
+}
+
+static void
+pc_bind_set0(struct wrapper_command_buffer *wcb, unsigned bind_point, VkPipelineLayout layout)
+{
+   if (!pc_upload(wcb))
+      return;
+   wcb->device->dispatch_table.CmdBindDescriptorSets(wcb->dispatch_handle,
+      (VkPipelineBindPoint)bind_point, layout, 0, 1, &wcb->pc_set, 1, &wcb->pc_offset);
+   wcb->pc_owned |= 1u << bind_point;
+   wcb->pc_current |= 1u << bind_point;
+}
+
+/* Called before the application binds or pushes descriptor sets with
+ * `layout` (bind_point -1: either). Returns whether the layout is emulated. */
+bool
+wrapper_push_ubo_bind_sets(struct wrapper_command_buffer *wcb, int bind_point,
+                           VkPipelineLayout layout)
+{
+   bool emulated = wrapper_push_ubo_layout(wcb->device, layout);
+   for (unsigned bp = 0; bp < 2; bp++) {
+      if (bind_point >= 0 && bp != (unsigned)bind_point)
+         continue;
+      if (!emulated)
+         wcb->pc_owned &= ~(1u << bp);
+      else if (!(wcb->pc_owned & (1u << bp)))
+         pc_bind_set0(wcb, bp, layout);
+   }
+   return emulated;
+}
+
 void
 wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point)
 {
    VkPipelineLayout layout = wcb->pc_layout[bind_point];
    uint8_t bit = 1u << bind_point;
-   if (!layout)
+   if (!layout || !pc_upload(wcb))
       return;
-   bool upload = (wcb->pc_dirty & bit) || !wcb->pc_set[bind_point];
-   if (upload) {
-      uint8_t *ptr;
-      if (!pc_alloc(wcb, &wcb->pc_set[bind_point], &wcb->pc_offset[bind_point], &ptr)) {
-         static bool logged;
-         if (!logged) {
-            logged = true;
-            WRAPPER_LOG(error, "Push constants: out of upload memory, draw keeps old data");
-         }
-         wcb->pc_set[bind_point] = VK_NULL_HANDLE;
-         return;
-      }
-      memcpy(ptr, wcb->pc_data, PC_SIZE);
-      wcb->pc_dirty &= ~bit;
-   }
-   if (upload || (wcb->pc_rebind & bit)) {
-      wcb->device->dispatch_table.CmdBindDescriptorSets(wcb->dispatch_handle,
-         (VkPipelineBindPoint)bind_point, layout, 0, 1, &wcb->pc_set[bind_point], 1,
-         &wcb->pc_offset[bind_point]);
-      wcb->pc_rebind &= ~bit;
-   }
+   if (!(wcb->pc_owned & wcb->pc_current & bit))
+      pc_bind_set0(wcb, bind_point, layout);
 }
 
 void
 wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb)
 {
    wcb->pc_layout[0] = wcb->pc_layout[1] = VK_NULL_HANDLE;
-   wcb->pc_set[0] = wcb->pc_set[1] = VK_NULL_HANDLE;
-   wcb->pc_dirty = 3;
-   wcb->pc_rebind = 3;
+   wcb->pc_set = VK_NULL_HANDLE;
+   wcb->pc_dirty = true;
+   wcb->pc_owned = 0;
+   wcb->pc_current = 0;
    wcb->pc_chunk = 0;
    wcb->pc_used = 0;
 }

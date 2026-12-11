@@ -2920,7 +2920,9 @@ wrapper_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
                                const VkWriteDescriptorSet *pDescriptorWrites)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   wcb->pc_rebind = 3;
+   if (wcb->device->emulate_push_constants &&
+       pipelineBindPoint <= VK_PIPELINE_BIND_POINT_COMPUTE)
+      wrapper_push_ubo_bind_sets(wcb, pipelineBindPoint, layout);
    if (!wcb->device->emulate_push_descriptor) {
       set = wrapper_layout_set_index(wcb->device, layout, set);
       wcb->device->dispatch_table.CmdPushDescriptorSetKHR(wcb->dispatch_handle,
@@ -2979,7 +2981,8 @@ wrapper_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
                                            const void *pData)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   wcb->pc_rebind = 3;
+   if (wcb->device->emulate_push_constants)
+      wrapper_push_ubo_bind_sets(wcb, -1, layout);
    if (!wcb->device->emulate_push_descriptor) {
       set = wrapper_layout_set_index(wcb->device, layout, set);
       wcb->device->dispatch_table.CmdPushDescriptorSetWithTemplateKHR(
@@ -3095,14 +3098,15 @@ wrapper_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
       return;
    if (pdev->raises_push_constant_limit) {
       uint32_t limit = pdev->properties2.properties.limits.maxPushConstantsSize;
-      if (offset >= limit) {
-         WRAPPER_LOG(error, "Dropping push constants past the driver's %u bytes (offset %u size %u)",
-                     limit, offset, size);
-         return;
-      }
       if (offset + size > limit) {
-         WRAPPER_LOG(error, "Dropping push constants past the driver's %u bytes (offset %u size %u)",
-                     limit, offset, size);
+         static bool logged;
+         if (!logged) {
+            logged = true;
+            WRAPPER_LOG(error, "Dropping push constants past the driver's %u bytes (offset %u size %u)",
+                        limit, offset, size);
+         }
+         if (offset >= limit)
+            return;
          size = limit - offset;
       }
    }
@@ -3238,11 +3242,11 @@ wrapper_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint
                               uint32_t dynamicOffsetCount, const uint32_t *pDynamicOffsets)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
-   if (wcb->device->emulate_push_constants) {
-      wcb->pc_rebind = 3;
-      if (wrapper_push_ubo_layout(wcb->device, layout))
-         firstSet++;
-   }
+   if (wcb->device->emulate_push_constants &&
+       (pipelineBindPoint <= VK_PIPELINE_BIND_POINT_COMPUTE
+           ? wrapper_push_ubo_bind_sets(wcb, pipelineBindPoint, layout)
+           : wrapper_push_ubo_layout(wcb->device, layout)))
+      firstSet++;
    if (wcb->device->fold_sets &&
        wrapper_fold_bind(wcb, pipelineBindPoint, layout, firstSet, descriptorSetCount,
                          pDescriptorSets, dynamicOffsetCount, pDynamicOffsets))
@@ -4391,8 +4395,11 @@ wrapper_fold_remap_stages(struct wrapper_device *device, VkPipelineLayout layout
          size_t words = 0;
          uint32_t *moved = wrapper_push_ubo_rewrite_spirv(code, size / 4, &words);
          free(code);
-         if (!moved)
-            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         if (!moved) {
+            WRAPPER_LOG(error, "Push constants: cannot move a shader's push constant block "
+                        "to the uniform buffer");
+            return VK_ERROR_INITIALIZATION_FAILED;
+         }
          code = moved;
          size = words * 4;
       }
@@ -5537,7 +5544,7 @@ wrapper_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    }
    wcb->device->dispatch_table.CmdExecuteCommands(
       wcb->dispatch_handle, commandBufferCount, command_buffers);
-   wcb->pc_rebind = 3;
+   wcb->pc_owned = 0;
 }
 
 static uint32_t *

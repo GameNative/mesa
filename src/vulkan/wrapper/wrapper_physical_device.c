@@ -401,6 +401,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          !(engine && strstr(engine, "vkd3d"));
       pdevice->emulate_push_constants = pdevice->raises_push_constant_limit &&
          pc_limits->maxBoundDescriptorSets > 1 &&
+         pc_limits->maxDescriptorSetUniformBuffersDynamic > 0 &&
          debug_get_bool_option("WRAPPER_EMULATE_PUSH_CONSTANTS", true);
       if (pdevice->raises_push_constant_limit) {
          /* Library pipelines and descriptor buffers cannot take the wrapper's

@@ -367,14 +367,17 @@ struct wrapper_command_buffer {
    uint32_t divisor_saved_strides[32];
    uint32_t divisor_saved_valid;
    /* Push constant emulation: the application's push constants, the layout of
-    * the bound emulated pipeline per bind point (graphics, compute) and the
-    * upload buffers of this command buffer. */
+    * the bound emulated pipeline per bind point (graphics, compute), the last
+    * upload and the upload buffers of this command buffer. pc_owned: set 0
+    * holds the wrapper's buffer, bound with an emulated layout; pc_current:
+    * and it is the last upload. One bit per bind point. */
    uint8_t pc_data[256];
    VkPipelineLayout pc_layout[2];
-   uint8_t pc_dirty;
-   uint8_t pc_rebind;
-   VkDescriptorSet pc_set[2];
-   uint32_t pc_offset[2];
+   bool pc_dirty;
+   uint8_t pc_owned;
+   uint8_t pc_current;
+   VkDescriptorSet pc_set;
+   uint32_t pc_offset;
    struct wrapper_pc_chunk *pc_chunks;
    uint32_t pc_chunk_count;
    uint32_t pc_chunk;
@@ -515,6 +518,8 @@ void wrapper_push_ubo_bind_pipeline(struct wrapper_command_buffer *wcb,
                                     VkPipelineBindPoint bind_point, VkPipeline pipeline);
 bool wrapper_push_ubo_push(struct wrapper_command_buffer *wcb, VkPipelineLayout layout,
                            uint32_t offset, uint32_t size, const void *values);
+bool wrapper_push_ubo_bind_sets(struct wrapper_command_buffer *wcb, int bind_point,
+                                VkPipelineLayout layout);
 void wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point);
 void wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb);
 void wrapper_push_ubo_free(struct wrapper_command_buffer *wcb);
