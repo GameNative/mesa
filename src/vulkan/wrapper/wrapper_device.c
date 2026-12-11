@@ -10,6 +10,7 @@
 #include "spirv_patcher.hpp"
 #include "wrapper_spirv_lower.h"
 #include "util/ralloc.h"
+#include "util/u_atomic.h"
 #include "vk_enum_to_str.h"
 #include "wrapper_entrypoints.h"
 #include "wrapper_trampolines.h"
@@ -4041,6 +4042,9 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                const VkAllocationCallbacks *pAllocator,
                                VkPipeline *pPipelines)
 {
+   static unsigned next_call;
+   const unsigned call = p_atomic_inc_return(&next_call);
+   fprintf(stderr, "[WRAPPER_COMPUTE] %u enter count=%u\n", call, createInfoCount);
    VK_FROM_HANDLE(wrapper_device, device, _device);
 
    for (uint32_t i = 0; i < createInfoCount; i++)
@@ -4050,9 +4054,13 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    for (uint32_t i = 0; device->fold_sets && i < createInfoCount; i++)
       fold |= wrapper_fold_layout_folded(device, pCreateInfos[i].layout);
 
-   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount)
-      return device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
+   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
+      fprintf(stderr, "[WRAPPER_COMPUTE] %u dispatch direct\n", call);
+      VkResult result = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+      fprintf(stderr, "[WRAPPER_COMPUTE] %u driver returned %d; exit\n", call, result);
+      return result;
+   }
 
    VkComputePipelineCreateInfo *infos = malloc(createInfoCount * sizeof(*infos));
    VkShaderModule *modules = malloc(createInfoCount * sizeof(*modules));
@@ -4062,6 +4070,7 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    if (!infos || !modules) {
       free(infos);
       free(modules);
+      fprintf(stderr, "[WRAPPER_COMPUTE] %u exit out of memory\n", call);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -4079,10 +4088,12 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                             fold_modules, &fold_module_count);
    }
 
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS) {
+      fprintf(stderr, "[WRAPPER_COMPUTE] %u dispatch prepared\n", call);
       result = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          pipelineCache, createInfoCount, infos, pAllocator, pPipelines);
-   else
+      fprintf(stderr, "[WRAPPER_COMPUTE] %u driver returned %d\n", call, result);
+   } else
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
 
@@ -4091,6 +4102,7 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       wrapper_fold_destroy_modules(device, fold_modules, fold_module_count);
    free(fold_modules);
    free(infos);
+   fprintf(stderr, "[WRAPPER_COMPUTE] %u exit %d\n", call, result);
    return result;
 }
 
