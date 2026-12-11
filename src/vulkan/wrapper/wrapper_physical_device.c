@@ -1123,7 +1123,20 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
 
          if (driver_id > 0)
          	vk12_prop->driverID = driver_id;
-         
+
+         /* Off by default. DXVK keys only its tiler mode on this driver ID;
+          * Venus is an ID DXVK never matches. */
+         if (eng && strstr(eng, "DXVK") &&
+             vk12_prop->driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY &&
+             !debug_get_bool_option("WRAPPER_DXVK_IMAGINATION_TILER", true)) {
+            static bool logged;
+            if (!logged) {
+               logged = true;
+               WRAPPER_LOG(info, "Hiding the Imagination driver ID from DXVK, so it leaves tiler mode off");
+            }
+            vk12_prop->driverID = VK_DRIVER_ID_MESA_VENUS;
+         }
+
          asprintf(&driver_info, "%d.%d.%d", 
             VK_VERSION_MAJOR(pProperties->properties.driverVersion),
             VK_VERSION_MINOR(pProperties->properties.driverVersion),
