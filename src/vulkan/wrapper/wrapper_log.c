@@ -20,6 +20,16 @@ static struct wrapper_log wrapper_log_options[] = {
 };
 
 uint64_t wrapper_log_mask;
+int wrapper_log_saved_stdout = -1;
+int wrapper_log_saved_stderr = -1;
+
+int
+wrapper_diag_path_is_stdio(const char *path)
+{
+   return path && (!strcmp(path, "stdout") || !strcmp(path, "stderr") ||
+                   !strcmp(path, "/dev/stdout") || !strcmp(path, "/dev/stderr") ||
+                   !strcmp(path, "/proc/self/fd/1") || !strcmp(path, "/proc/self/fd/2"));
+}
 
 static void get_formatted_date_time(char *buf, size_t length) 
 {  
@@ -107,7 +117,13 @@ void write_to_logfile(const char *fmt, const char *level, ...)  {
        } 
    }
 
-   if (wrapper_log_file) {
+   /* A log on stdout stays on the original stdout after WRAPPER_DIAG moved
+    * stdout into the diag file; the stderr copy below still reaches the file. */
+   if (wrapper_log_file == stdout && wrapper_log_saved_stdout >= 0) {
+      dprintf(wrapper_log_saved_stdout, "[%s]: ", level);
+      vdprintf(wrapper_log_saved_stdout, fmt, va_args);
+      dprintf(wrapper_log_saved_stdout, "\n");
+   } else if (wrapper_log_file) {
       fprintf(wrapper_log_file, "[%s]: ", level);
       vfprintf(wrapper_log_file, fmt, va_args);
       fprintf(wrapper_log_file, "\n");

@@ -35,6 +35,14 @@ get_wrapper_log_level(const char *option);
 void
 write_to_logfile(const char *fmt, const char *level, ...);
 
+/* The process's stdout and stderr from before WRAPPER_DIAG moved them into the
+ * diag file, or -1. */
+extern int wrapper_log_saved_stdout;
+extern int wrapper_log_saved_stderr;
+
+int
+wrapper_diag_path_is_stdio(const char *path);
+
 #ifdef __cplusplus
 }
 #endif

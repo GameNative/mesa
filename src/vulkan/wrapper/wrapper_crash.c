@@ -182,6 +182,17 @@ crash_chain(int sig, siginfo_t *info, void *uc)
    raise(sig);
 }
 
+/* To stderr, and to the original stderr when WRAPPER_DIAG moved stderr into
+ * its file, so the fault line reaches the normal log either way. */
+static void
+crash_write(const char *buf, size_t len)
+{
+   ssize_t r = write(STDERR_FILENO, buf, len);
+   if (wrapper_log_saved_stderr >= 0)
+      r = write(wrapper_log_saved_stderr, buf, len);
+   (void)r;
+}
+
 /* Frame-record walk after the main line is out. Records are read through
  * process_vm_readv so a clobbered frame pointer ends the walk with EFAULT
  * instead of faulting inside the handler. */
@@ -198,8 +209,7 @@ crash_write_frames(uintptr_t fp)
       char buf[256], *p = buf, *end = buf + sizeof(buf) - 1;
       crash_put_location(&p, end, "[WRAPPER_DIAG]   frame ", frame[1]);
       *p++ = '\n';
-      ssize_t r = write(STDERR_FILENO, buf, p - buf);
-      (void)r;
+      crash_write(buf, p - buf);
       if (frame[0] <= fp)
          return;
       fp = frame[0];
@@ -234,8 +244,7 @@ crash_handler(int sig, siginfo_t *info, void *ucontext)
       if (lr)
          crash_put_location(&p, end, ", lr ", lr);
       *p++ = '\n';
-      ssize_t r = write(STDERR_FILENO, buf, p - buf);
-      (void)r;
+      crash_write(buf, p - buf);
       crash_write_frames(fp);
    }
    errno = saved_errno;

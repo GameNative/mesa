@@ -1275,8 +1275,6 @@ wrapper_driver_id_str(VkDriverId id)
  * NATIVELY supports vs what the wrapper advertises to the D3D layer, so a
  * failing game on any device can be diagnosed from the report alone. Pair it
  * with app-side VKD3D_DEBUG=warn / DXVK_LOG_LEVEL=info / WINEDEBUG=+vulkan. */
-static int wrapper_diag_stderr = -1;
-
 static void
 wrapper_emit_diag(struct wrapper_physical_device *pdev,
                   const VkDeviceCreateInfo *ci, VkResult result)
@@ -1323,11 +1321,14 @@ wrapper_emit_diag(struct wrapper_physical_device *pdev,
    {
       const char *e = pdev->instance->vk.app_info.engine_name;
       static int redirected = 0;
-      if (!redirected && e && (strstr(e, "DXVK") || strstr(e, "vkd3d"))) {
+      /* A stdio WRAPPER_DIAG_FILE keeps the output where it already goes. */
+      if (!redirected && e && (strstr(e, "DXVK") || strstr(e, "vkd3d")) &&
+          !wrapper_diag_path_is_stdio(path)) {
          redirected = 1;
          int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
          if (fd >= 0) {
-            wrapper_diag_stderr = dup(2);
+            wrapper_log_saved_stdout = dup(1);
+            wrapper_log_saved_stderr = dup(2);
             dup2(fd, 1);   /* stdout: vkd3d/wine 'System.out' errors */
             dup2(fd, 2);   /* stderr */
             if (fd > 2) close(fd);
@@ -6453,18 +6454,22 @@ wrapper_diag_append(const char *fmt, ...)
       return;
    /* BCn status lines also go to the stderr the process had before it was
     * redirected into the diag file, where the launcher log sees them */
-   if (wrapper_diag_stderr >= 0 && !strncmp(fmt, "[BCN]", 5)) {
+   if (wrapper_log_saved_stderr >= 0 && !strncmp(fmt, "[BCN]", 5)) {
       va_list ap;
       va_start(ap, fmt);
-      vdprintf(wrapper_diag_stderr, fmt, ap);
+      vdprintf(wrapper_log_saved_stderr, fmt, ap);
       va_end(ap);
    }
+   const char *df = getenv("WRAPPER_DIAG_FILE");
    const char *aid = getenv("WRAPPER_DIAG_APPID");
    char tp[256];
-   snprintf(tp, sizeof(tp),
-      "/data/data/app.gamenative/files/imagefs/usr/tmp/wrapper_diag_%s.txt",
-      (aid && aid[0]) ? aid : "unknown");
-   FILE *f = fopen(tp, "a");
+   if (df && df[0])
+      snprintf(tp, sizeof(tp), "%s", df);
+   else
+      snprintf(tp, sizeof(tp),
+         "/data/data/app.gamenative/files/imagefs/usr/tmp/wrapper_diag_%s.txt",
+         (aid && aid[0]) ? aid : "unknown");
+   FILE *f = wrapper_diag_path_is_stdio(tp) ? NULL : fopen(tp, "a");
    va_list ap;
    va_start(ap, fmt); vfprintf(stderr, fmt, ap); va_end(ap);
    if (f) { va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap); fclose(f); }
