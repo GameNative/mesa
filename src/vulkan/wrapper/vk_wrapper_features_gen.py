@@ -166,6 +166,9 @@ class FeatureStruct:
 TEMPLATE_C = Template(COPYRIGHT + """
 /* This file generated from ${filename}, don't edit directly. */
 
+#include <stddef.h>
+#include <string.h>
+
 #include "wrapper_private.h"
 #include "wrapper_log.h"
 #include "vk_physical_device_features.h"
@@ -249,6 +252,26 @@ wrapper_mask_feature_chain(const struct wrapper_physical_device *physical_device
 }
 
 #undef MASK
+
+bool
+wrapper_clear_feature(struct vk_features *features, const char *name)
+{
+   static const struct {
+      const char *name;
+      size_t offset;
+   } table[] = {
+% for flag in all_flags:
+      { "${flag}", offsetof(struct vk_features, ${flag}) },
+% endfor
+   };
+   for (size_t i = 0; i < ARRAY_SIZE(table); i++) {
+      if (!strcmp(table[i].name, name)) {
+         *(bool *)((char *)features + table[i].offset) = false;
+         return true;
+      }
+   }
+   return false;
+}
 """)
 
 def get_pdev_features(doc):

@@ -1633,6 +1633,13 @@ if (pdf2 && pdf2->features.f) { \
    device->cmdbuf_entry_barrier = debug_get_bool_option("WRAPPER_CMDBUF_ENTRY_BARRIER",
       physical_device->driver_properties.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
 
+   /* Diagnostic: hand the driver modules with specialization constants
+    * already applied, so its compiler sees plain constants. */
+   device->freeze_spec_constants =
+      debug_get_bool_option("WRAPPER_FREEZE_SPEC_CONSTANTS", false);
+   if (device->freeze_spec_constants)
+      WRAPPER_LOG(info, "Freezing specialization constants into pipeline shaders");
+
    /* The PowerVR proprietary compiler returns the subgroup size times c for a
     * subgroup add of a constant c when fewer lanes are active (64 threads in a
     * 128-wide subgroup give 128 for WaveActiveSum(1)); the ballot bit count of
@@ -4419,7 +4426,7 @@ wrapper_tracks_shader_code(const struct wrapper_device *device)
 {
    return device->emulate_dynamic_stride || device->emulate_vertex_divisor ||
           device->emulate_eds || device->emulate_eds2 || device->fold_sets ||
-          device->emulate_push_constants;
+          device->emulate_push_constants || device->freeze_spec_constants;
 }
 
 static bool
@@ -4498,6 +4505,27 @@ wrapper_layout_remapped(struct wrapper_device *device, VkPipelineLayout layout)
           wrapper_push_ubo_layout(device, layout);
 }
 
+static bool
+wrapper_stage_freezes(const struct wrapper_device *device,
+                      const VkPipelineShaderStageCreateInfo *stage)
+{
+   return device->freeze_spec_constants && stage->pSpecializationInfo &&
+          stage->pSpecializationInfo->mapEntryCount;
+}
+
+/* Pipelines whose stages get rewritten SPIR-V at pipeline creation. */
+static bool
+wrapper_stages_rewritten(struct wrapper_device *device, VkPipelineLayout layout,
+                         const VkPipelineShaderStageCreateInfo *stages, uint32_t count)
+{
+   if (wrapper_layout_remapped(device, layout))
+      return true;
+   for (uint32_t i = 0; i < count; i++)
+      if (wrapper_stage_freezes(device, &stages[i]))
+         return true;
+   return false;
+}
+
 static VkResult
 wrapper_fold_remap_stages(struct wrapper_device *device, VkPipelineLayout layout,
                           VkPipelineShaderStageCreateInfo *stages, uint32_t count,
@@ -4506,11 +4534,25 @@ wrapper_fold_remap_stages(struct wrapper_device *device, VkPipelineLayout layout
    bool push_ubo = wrapper_push_ubo_layout(device, layout);
    bool folded = device->fold_sets && wrapper_fold_layout_folded(device, layout);
    for (uint32_t i = 0; i < count; i++) {
+      bool freeze = wrapper_stage_freezes(device, &stages[i]);
+      if (!push_ubo && !folded && !freeze)
+         continue;
       size_t size = 0;
       uint32_t *code = wrapper_stride_module_code(device, stages[i].module, &size);
       if (!code) {
          WRAPPER_LOG(error, "Remapped pipeline layout: no SPIR-V recorded for a shader module");
          return VK_ERROR_INITIALIZATION_FAILED;
+      }
+      if (freeze) {
+         size_t words = 0;
+         uint32_t *frozen = wrapper_spirv_freeze_spec_constants(code, size / 4,
+                                                                stages[i].pSpecializationInfo,
+                                                                &words);
+         if (frozen) {
+            free(code);
+            code = frozen;
+            size = words * 4;
+         }
       }
       if (push_ubo) {
          size_t words = 0;
@@ -4588,7 +4630,8 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
 
    bool fold = false;
    for (uint32_t i = 0; i < createInfoCount; i++)
-      fold |= wrapper_layout_remapped(device, pCreateInfos[i].layout);
+      fold |= wrapper_stages_rewritten(device, pCreateInfos[i].layout,
+                                       &pCreateInfos[i].stage, 1);
 
    if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
       wrapper_call_phase("vkCreateComputePipelines (in the driver)");
@@ -4616,7 +4659,7 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
       result = wrapper_lower_inline_shader_stage(device, &infos[i].stage,
                                                  modules, &module_count);
       if (result == VK_SUCCESS && fold && fold_modules &&
-          wrapper_layout_remapped(device, infos[i].layout))
+          wrapper_stages_rewritten(device, infos[i].layout, &infos[i].stage, 1))
          result = wrapper_fold_remap_stages(device, infos[i].layout, &infos[i].stage, 1,
                                             fold_modules, &fold_module_count);
    }
@@ -4776,7 +4819,8 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
    uint32_t fold_module_count = 0;
    bool fold = false;
    for (uint32_t i = 0; i < createInfoCount; i++)
-      fold |= wrapper_layout_remapped(device, pCreateInfos[i].layout);
+      fold |= wrapper_stages_rewritten(device, pCreateInfos[i].layout,
+                                       pCreateInfos[i].pStages, pCreateInfos[i].stageCount);
    if (fold) {
       uint32_t stage_total = 0;
       for (uint32_t i = 0; i < createInfoCount; i++)
@@ -4790,7 +4834,8 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
          memcpy(fold_infos, pCreateInfos, createInfoCount * sizeof(*fold_infos));
          uint32_t at = 0;
          for (uint32_t i = 0; i < createInfoCount && fr == VK_SUCCESS; i++) {
-            if (!wrapper_layout_remapped(device, fold_infos[i].layout))
+            if (!wrapper_stages_rewritten(device, fold_infos[i].layout,
+                                          fold_infos[i].pStages, fold_infos[i].stageCount))
                continue;
             memcpy(&fold_stages[at], fold_infos[i].pStages,
                    fold_infos[i].stageCount * sizeof(*fold_stages));

@@ -743,6 +743,23 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->dma_heap_fd = open("/dev/ion", O_RDONLY);
       }
 
+      /* Diagnostic: hide features by member name. Clearing the base copy too
+       * keeps them out of the device create chain the driver sees. */
+      const char *feature_blacklist = getenv("WRAPPER_FEATURE_BLACKLIST");
+      if (feature_blacklist && *feature_blacklist) {
+         char *list = strdup(feature_blacklist), *save = NULL;
+         for (char *name = list ? strtok_r(list, ", ", &save) : NULL; name;
+              name = strtok_r(NULL, ", ", &save)) {
+            if (wrapper_clear_feature(&pdevice->vk.supported_features, name)) {
+               wrapper_clear_feature(&pdevice->base_supported_features, name);
+               WRAPPER_LOG(info, "Hiding feature %s (WRAPPER_FEATURE_BLACKLIST)", name);
+            } else {
+               WRAPPER_LOG(error, "WRAPPER_FEATURE_BLACKLIST: unknown feature %s", name);
+            }
+         }
+         free(list);
+      }
+
       char *wrapper_resource_type = getenv("WRAPPER_RESOURCE_TYPE");
 
       pdevice->resource_type = wrapper_resource_type ? wrapper_resource_type : "auto";
