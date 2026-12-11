@@ -158,6 +158,7 @@ static void *
 hq_worker(void *arg)
 {
    struct wrapper_device *device = arg;
+   wrapper_call_enter("wrapper BCn HQ worker thread");
    struct bcn_hq *hq = device->bcn_hq;
 #ifdef SCHED_IDLE
    struct sched_param sp = { 0 };

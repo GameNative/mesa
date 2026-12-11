@@ -8,6 +8,9 @@
 #include "wrapper_log.h"
 
 #include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <sys/uio.h>
 #include <link.h>
 #include <pthread.h>
 #include <signal.h>
@@ -30,6 +33,22 @@ static uintptr_t crash_driver_probe;
 static struct sigaction crash_old_segv, crash_old_bus;
 static pthread_key_t crash_call_key;
 static bool crash_key_ok;
+bool wrapper_crash_on;
+static __thread char crash_detail[256];
+
+/* Names the current call with formatted detail, kept in a per-thread buffer
+ * the handler only reads through the marker pointer. */
+void
+wrapper_call_detail(const char *fmt, ...)
+{
+   if (!wrapper_crash_on || !crash_key_ok)
+      return;
+   va_list args;
+   va_start(args, fmt);
+   vsnprintf(crash_detail, sizeof(crash_detail), fmt, args);
+   va_end(args);
+   pthread_setspecific(crash_call_key, crash_detail);
+}
 
 __attribute__((constructor)) static void
 wrapper_crash_key_init(void)
@@ -40,7 +59,7 @@ wrapper_crash_key_init(void)
 const char *
 wrapper_call_enter(const char *name)
 {
-   if (!crash_key_ok)
+   if (!wrapper_crash_on || !crash_key_ok)
       return NULL;
    const char *prev = pthread_getspecific(crash_call_key);
    pthread_setspecific(crash_call_key, name);
@@ -50,14 +69,14 @@ wrapper_call_enter(const char *name)
 void
 wrapper_call_leave(const char **prev)
 {
-   if (crash_key_ok)
+   if (wrapper_crash_on && crash_key_ok)
       pthread_setspecific(crash_call_key, *prev);
 }
 
 void
 wrapper_call_phase(const char *name)
 {
-   if (crash_key_ok)
+   if (wrapper_crash_on && crash_key_ok)
       pthread_setspecific(crash_call_key, name);
 }
 
@@ -163,16 +182,41 @@ crash_chain(int sig, siginfo_t *info, void *uc)
    raise(sig);
 }
 
+/* Frame-record walk after the main line is out. Records are read through
+ * process_vm_readv so a clobbered frame pointer ends the walk with EFAULT
+ * instead of faulting inside the handler. */
+static void
+crash_write_frames(uintptr_t fp)
+{
+   for (unsigned i = 0; i < 16 && fp && !(fp & 0xf); i++) {
+      uintptr_t frame[2];
+      struct iovec local = { frame, sizeof(frame) };
+      struct iovec remote = { (void *)fp, sizeof(frame) };
+      if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != (ssize_t)sizeof(frame) ||
+          !frame[1])
+         return;
+      char buf[256], *p = buf, *end = buf + sizeof(buf) - 1;
+      crash_put_location(&p, end, "[WRAPPER_DIAG]   frame ", frame[1]);
+      *p++ = '\n';
+      ssize_t r = write(STDERR_FILENO, buf, p - buf);
+      (void)r;
+      if (frame[0] <= fp)
+         return;
+      fp = frame[0];
+   }
+}
+
 static void
 crash_handler(int sig, siginfo_t *info, void *ucontext)
 {
    int saved_errno = errno;
    const char *call = crash_key_ok ? pthread_getspecific(crash_call_key) : NULL;
-   uintptr_t pc = 0, lr = 0;
+   uintptr_t pc = 0, lr = 0, fp = 0;
 #if defined(__aarch64__)
    ucontext_t *uc = ucontext;
    pc = uc->uc_mcontext.pc;
    lr = uc->uc_mcontext.regs[30];
+   fp = uc->uc_mcontext.regs[29];
 #elif defined(__x86_64__)
    ucontext_t *uc = ucontext;
    pc = uc->uc_mcontext.gregs[REG_RIP];
@@ -192,6 +236,7 @@ crash_handler(int sig, siginfo_t *info, void *ucontext)
       *p++ = '\n';
       ssize_t r = write(STDERR_FILENO, buf, p - buf);
       (void)r;
+      crash_write_frames(fp);
    }
    errno = saved_errno;
    crash_chain(sig, info, ucontext);
@@ -225,6 +270,7 @@ wrapper_crash_handler_install(const void *driver_function)
       if (segv.sa_sigaction && sigaction(SIGSEGV, &segv, NULL) == 0 &&
           sigaction(SIGBUS, &bus, NULL) == 0) {
          installed = true;
+         wrapper_crash_on = true;
          WRAPPER_LOG(info, "Crash aid installed: %u modules, driver %s",
                      crash_module_count,
                      crash_driver_module >= 0 ? crash_modules[crash_driver_module].name

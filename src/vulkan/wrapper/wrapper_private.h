@@ -587,8 +587,21 @@ void wrapper_crash_handler_install(const void *driver_function);
 const char *wrapper_call_enter(const char *name);
 void wrapper_call_leave(const char **prev);
 void wrapper_call_phase(const char *name);
+void wrapper_call_detail(const char *fmt, ...) PRINTFLIKE(1, 2);
+extern bool wrapper_crash_on;
+static inline const char *
+wrapper_call_enter_if_on(const char *name)
+{
+   return wrapper_crash_on ? wrapper_call_enter(name) : NULL;
+}
+static inline void
+wrapper_call_leave_if_on(const char **prev)
+{
+   if (wrapper_crash_on)
+      wrapper_call_leave(prev);
+}
 #define WRAPPER_CALL(name) \
-   const char *wrapper_outer_call __attribute__((cleanup(wrapper_call_leave))) = \
-      wrapper_call_enter(name)
+   const char *wrapper_outer_call __attribute__((cleanup(wrapper_call_leave_if_on))) = \
+      wrapper_call_enter_if_on(name)
 
 #endif

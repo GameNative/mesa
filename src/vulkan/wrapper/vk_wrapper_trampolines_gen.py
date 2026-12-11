@@ -112,6 +112,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
 {
   % if e.params[0].type == 'VkDevice':
     VK_FROM_HANDLE(wrapper_device, vk_device, ${e.params[0].name});
+    WRAPPER_CALL("vk${e.name}");
     % if e.return_type == 'void':
       % if len(e.params) > 1:
     vk_device->dispatch_table.${e.name}(vk_device->dispatch_handle, ${e.call_params(1)});
@@ -127,6 +128,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     % endif
   % elif e.params[0].type == 'VkCommandBuffer':
     VK_FROM_HANDLE(wrapper_command_buffer, wcb, ${e.params[0].name});
+    WRAPPER_CALL("vk${e.name}");
     % if e.return_type == 'void':
       % if len(e.params) > 1:
     wcb->device->dispatch_table.${e.name}(wcb->dispatch_handle, ${e.call_params(1)});
@@ -142,6 +144,7 @@ ${e.prefixed_name('wrapper_tramp')}(${e.decl_params()})
     % endif
   % elif e.params[0].type == 'VkQueue':
     VK_FROM_HANDLE(wrapper_queue, wqueue, ${e.params[0].name});
+    WRAPPER_CALL("vk${e.name}");
     % if e.return_type == 'void':
       % if len(e.params) > 1:
     wqueue->device->dispatch_table.${e.name}(wqueue->dispatch_handle, ${e.call_params(1)});

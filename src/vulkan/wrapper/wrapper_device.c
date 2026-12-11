@@ -573,6 +573,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_DeviceWaitIdle(VkDevice _device)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDeviceWaitIdle");
    if (!device->query_reset_queue)
       return device->dispatch_table.DeviceWaitIdle(device->dispatch_handle);
 
@@ -731,6 +732,32 @@ wrapper_create_null_resources(struct wrapper_device *device)
                   device->null_buffer_view ? "ok" : "missing");
 }
 
+static bool
+wrapper_write_element_is_null(const VkWriteDescriptorSet *w, uint32_t j)
+{
+   switch (w->descriptorType) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+      return !w->pBufferInfo || w->pBufferInfo[j].buffer == VK_NULL_HANDLE;
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      return !w->pImageInfo || w->pImageInfo[j].sampler == VK_NULL_HANDLE;
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+      return !w->pImageInfo || w->pImageInfo[j].sampler == VK_NULL_HANDLE ||
+             w->pImageInfo[j].imageView == VK_NULL_HANDLE;
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      return !w->pImageInfo || w->pImageInfo[j].imageView == VK_NULL_HANDLE;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return !w->pTexelBufferView || w->pTexelBufferView[j] == VK_NULL_HANDLE;
+   default:
+      return false;
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
                              const VkWriteDescriptorSet *pDescriptorWrites,
@@ -738,6 +765,7 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
                              const VkCopyDescriptorSet *pDescriptorCopies)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkUpdateDescriptorSets");
    VkWriteDescriptorSet *fold_writes = (VkWriteDescriptorSet *)pDescriptorWrites;
    VkCopyDescriptorSet *fold_copies = (VkCopyDescriptorSet *)pDescriptorCopies;
    if (device->fold_sets &&
@@ -759,6 +787,7 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
    VkWriteDescriptorSet *writes =
       malloc(sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
    memcpy(writes, pDescriptorWrites, sizeof(VkWriteDescriptorSet) * descriptorWriteCount);
+   unsigned null_count = 0;
 
    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
       const VkWriteDescriptorSet *w = &pDescriptorWrites[i];
@@ -772,6 +801,7 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          memcpy(bi, w->pBufferInfo, sizeof(*bi) * n);
          for (uint32_t j = 0; j < n; j++)
             if (bi[j].buffer == VK_NULL_HANDLE) {
+               null_count++;
                bi[j].buffer = device->null_buffer;
                bi[j].offset = 0; bi[j].range = VK_WHOLE_SIZE;
             }
@@ -788,13 +818,16 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          for (uint32_t j = 0; j < n; j++) {
             if ((w->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) &&
                 ii[j].imageView == VK_NULL_HANDLE) {
+               null_count++;
                ii[j].imageView = device->null_image_view;
                ii[j].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
             }
             if ((w->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
                  w->descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
-                ii[j].sampler == VK_NULL_HANDLE)
+                ii[j].sampler == VK_NULL_HANDLE) {
+               null_count++;
                ii[j].sampler = device->null_sampler;
+            }
          }
          writes[i].pImageInfo = ii;
          break;
@@ -807,6 +840,7 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          memcpy(views, w->pTexelBufferView, sizeof(*views) * n);
          for (uint32_t j = 0; j < n; j++)
             if (views[j] == VK_NULL_HANDLE) {
+               null_count++;
                views[j] = device->null_buffer_view;
             }
          writes[i].pTexelBufferView = views;
@@ -815,6 +849,26 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
       default:
          break;
       }
+   }
+
+   if (wrapper_crash_on) {
+      int left_write = -1, left_element = -1;
+      for (uint32_t i = 0; i < descriptorWriteCount && left_write < 0; i++)
+         for (uint32_t j = 0; j < writes[i].descriptorCount; j++)
+            if (wrapper_write_element_is_null(&writes[i], j)) {
+               left_write = i;
+               left_element = j;
+               break;
+            }
+      const VkWriteDescriptorSet *w =
+         &writes[left_write >= 0 ? (uint32_t)left_write : 0];
+      wrapper_call_detail("vkUpdateDescriptorSets (in the driver): %u writes, %u null replaced, "
+                          "%u copies; %s write %d set %p binding %u element %u type %d count %u",
+                          descriptorWriteCount, null_count, descriptorCopyCount,
+                          left_write >= 0 ? "still null at" : "first", left_write >= 0 ?
+                          left_write : 0, (void *)(uintptr_t)w->dstSet, w->dstBinding,
+                          w->dstArrayElement + (left_element > 0 ? left_element : 0),
+                          w->descriptorType, w->descriptorCount);
    }
 
    device->dispatch_table.UpdateDescriptorSets(device->dispatch_handle,
@@ -1845,6 +1899,7 @@ wrapper_CreateBuffer(VkDevice _device,
 					 VkBuffer *pBuffer)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateBuffer");
    VkResult res;
    VkExternalMemoryHandleTypeFlags handle_types = 0;
 
@@ -2125,6 +2180,7 @@ wrapper_CreateImage(VkDevice _device,
 					VkImage *pImage)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateImage");
    VkResult res;
    VkImageCreateInfo create_info;
    bool is_emulated_bgra8 = false;
@@ -2350,6 +2406,7 @@ wrapper_CreateImageView(VkDevice _device,
 						VkImageView *pView)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateImageView");
    VkImageViewCreateInfo create_info = *pCreateInfo;
    VkResult result;
 
@@ -2955,6 +3012,7 @@ wrapper_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
                                const VkWriteDescriptorSet *pDescriptorWrites)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_CALL("vkCmdPushDescriptorSetKHR");
    if (wcb->device->emulate_push_constants &&
        pipelineBindPoint <= VK_PIPELINE_BIND_POINT_COMPUTE)
       wrapper_push_ubo_bind_sets(wcb, pipelineBindPoint, layout);
@@ -3016,6 +3074,7 @@ wrapper_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
                                            const void *pData)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_CALL("vkCmdPushDescriptorSetWithTemplateKHR");
    if (wcb->device->emulate_push_constants)
       wrapper_push_ubo_bind_sets(wcb, -1, layout);
    if (!wcb->device->emulate_push_descriptor) {
@@ -3041,6 +3100,7 @@ wrapper_CreateDescriptorSetLayout(VkDevice _device,
                                  VkDescriptorSetLayout *pSetLayout)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateDescriptorSetLayout");
    VkResult r = wrapper_create_descriptor_set_layout(_device, pCreateInfo, pAllocator,
                                                      pSetLayout);
    if (r == VK_SUCCESS && device->fold_sets)
@@ -3105,6 +3165,7 @@ wrapper_DestroyDescriptorSetLayout(VkDevice _device,
                                   const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyDescriptorSetLayout");
    if (device->emulate_push_descriptor && descriptorSetLayout) {
       simple_mtx_lock(&device->push_mutex);
       struct wrapper_push_dsl *rec = _mesa_hash_table_u64_search(
@@ -3194,6 +3255,7 @@ wrapper_DestroyPipelineLayout(VkDevice _device, VkPipelineLayout pipelineLayout,
                              const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyPipelineLayout");
    if (device->emulate_push_descriptor && pipelineLayout) {
       simple_mtx_lock(&device->push_mutex);
       struct wrapper_push_pl *rec = _mesa_hash_table_u64_search(
@@ -3220,6 +3282,7 @@ wrapper_CreateDescriptorPool(VkDevice _device, const VkDescriptorPoolCreateInfo 
                              VkDescriptorPool *pDescriptorPool)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateDescriptorPool");
    if (device->fold_sets)
       wrapper_fold_note_pool(device, pCreateInfo);
    return device->dispatch_table.CreateDescriptorPool(device->dispatch_handle, pCreateInfo,
@@ -3231,6 +3294,7 @@ wrapper_DestroyDescriptorPool(VkDevice _device, VkDescriptorPool descriptorPool,
                               const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyDescriptorPool");
    if (device->fold_sets && descriptorPool)
       wrapper_fold_reset_pool(device, descriptorPool);
    device->dispatch_table.DestroyDescriptorPool(device->dispatch_handle, descriptorPool,
@@ -3242,6 +3306,7 @@ wrapper_ResetDescriptorPool(VkDevice _device, VkDescriptorPool descriptorPool,
                             VkDescriptorPoolResetFlags flags)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkResetDescriptorPool");
    if (device->fold_sets)
       wrapper_fold_reset_pool(device, descriptorPool);
    return device->dispatch_table.ResetDescriptorPool(device->dispatch_handle, descriptorPool,
@@ -3253,6 +3318,7 @@ wrapper_AllocateDescriptorSets(VkDevice _device, const VkDescriptorSetAllocateIn
                                VkDescriptorSet *pDescriptorSets)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkAllocateDescriptorSets");
    VkResult r = device->dispatch_table.AllocateDescriptorSets(device->dispatch_handle,
                                                               pAllocateInfo, pDescriptorSets);
    if (r == VK_SUCCESS && device->fold_sets)
@@ -3265,6 +3331,7 @@ wrapper_FreeDescriptorSets(VkDevice _device, VkDescriptorPool descriptorPool,
                            uint32_t descriptorSetCount, const VkDescriptorSet *pDescriptorSets)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkFreeDescriptorSets");
    if (device->fold_sets)
       wrapper_fold_free_sets(device, descriptorSetCount, pDescriptorSets);
    return device->dispatch_table.FreeDescriptorSets(device->dispatch_handle, descriptorPool,
@@ -3368,6 +3435,7 @@ wrapper_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
                                  const VkPushDescriptorSetInfo *pInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_CALL("vkCmdPushDescriptorSet2KHR");
    if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
       if (!wcb->device->emulate_maintenance6)
          wcb->device->dispatch_table.CmdPushDescriptorSet2KHR(wcb->dispatch_handle, pInfo);
@@ -3385,6 +3453,7 @@ wrapper_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
                                              const VkPushDescriptorSetWithTemplateInfo *pInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_CALL("vkCmdPushDescriptorSetWithTemplate2KHR");
    if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
       if (!wcb->device->emulate_maintenance6)
          wcb->device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR(wcb->dispatch_handle,
@@ -3504,6 +3573,7 @@ wrapper_CreateDescriptorUpdateTemplate(VkDevice _device,
    VkDescriptorUpdateTemplate *pDescriptorUpdateTemplate)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateDescriptorUpdateTemplate");
    return wrapper_create_update_template(device, pCreateInfo, pAllocator,
                                          pDescriptorUpdateTemplate);
 }
@@ -3554,6 +3624,7 @@ wrapper_DestroyDescriptorUpdateTemplate(VkDevice _device,
    const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyDescriptorUpdateTemplate");
    wrapper_destroy_update_template(device, descriptorUpdateTemplate, pAllocator);
 }
 
@@ -4898,6 +4969,7 @@ wrapper_DestroyPipeline(VkDevice _device, VkPipeline pipeline,
                         const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyPipeline");
    struct wrapper_dynamic_pipeline *dynamic = NULL;
 
    simple_mtx_lock(&device->resource_mutex);
@@ -5253,6 +5325,7 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   WRAPPER_CALL("vkQueueSubmit");
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
@@ -5300,6 +5373,7 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                      const VkSubmitInfo2* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   WRAPPER_CALL("vkQueueSubmit2");
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
    const bool serialise = wrapper_query_reset_owns_queue(queue);
