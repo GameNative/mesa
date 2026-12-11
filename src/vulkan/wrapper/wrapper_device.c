@@ -711,6 +711,24 @@ wrapper_create_null_resources(struct wrapper_device *device)
    }
    VkSamplerCreateInfo sci = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
    dt->CreateSampler(dev, &sci, NULL, &device->null_sampler);
+   if (device->null_buffer != VK_NULL_HANDLE) {
+      /* R32_UINT supports both texel buffer kinds everywhere; the buffer is
+       * zeroed, so any format the shader declares reads zero. */
+      VkBufferViewCreateInfo bvci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+         .buffer = device->null_buffer, .format = VK_FORMAT_R32_UINT,
+         .range = VK_WHOLE_SIZE,
+      };
+      dt->CreateBufferView(dev, &bvci, NULL, &device->null_buffer_view);
+   }
+   if (device->null_buffer == VK_NULL_HANDLE || device->null_image_view == VK_NULL_HANDLE ||
+       device->null_sampler == VK_NULL_HANDLE || device->null_buffer_view == VK_NULL_HANDLE)
+      WRAPPER_LOG(error, "Null descriptor emulation incomplete: buffer %s, image view %s, "
+                  "sampler %s, buffer view %s",
+                  device->null_buffer ? "ok" : "missing",
+                  device->null_image_view ? "ok" : "missing",
+                  device->null_sampler ? "ok" : "missing",
+                  device->null_buffer_view ? "ok" : "missing");
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -781,6 +799,19 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          writes[i].pImageInfo = ii;
          break;
       }
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
+         if (device->null_buffer_view == VK_NULL_HANDLE)
+            break;
+         VkBufferView *views = malloc(sizeof(*views) * n);
+         memcpy(views, w->pTexelBufferView, sizeof(*views) * n);
+         for (uint32_t j = 0; j < n; j++)
+            if (views[j] == VK_NULL_HANDLE) {
+               views[j] = device->null_buffer_view;
+            }
+         writes[i].pTexelBufferView = views;
+         break;
+      }
       default:
          break;
       }
@@ -794,6 +825,8 @@ wrapper_UpdateDescriptorSets(VkDevice _device, uint32_t descriptorWriteCount,
          free((void *)writes[i].pBufferInfo);
       if (writes[i].pImageInfo != pDescriptorWrites[i].pImageInfo)
          free((void *)writes[i].pImageInfo);
+      if (writes[i].pTexelBufferView != pDescriptorWrites[i].pTexelBufferView)
+         free((void *)writes[i].pTexelBufferView);
    }
    free(writes);
 }

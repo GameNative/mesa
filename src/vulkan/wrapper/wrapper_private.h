@@ -157,6 +157,7 @@ struct wrapper_device {
    VkDeviceMemory null_image_memory;
    VkImageView null_image_view;
    VkSampler null_sampler;
+   VkBufferView null_buffer_view;
 
    /* BC decode/encode and ASTC encode compute shaders, lazily initialized. */
    simple_mtx_t bcn_gpu_mutex;
