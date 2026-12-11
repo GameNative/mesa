@@ -1635,9 +1635,19 @@ if (pdf2 && pdf2->features.f) { \
     * subgroup add of a constant c when fewer lanes are active (64 threads in a
     * 128-wide subgroup give 128 for WaveActiveSum(1)); the ballot bit count of
     * the same lanes is right. */
+   VkPhysicalDeviceSubgroupProperties sg_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+   };
+   VkPhysicalDeviceProperties2 sg_props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+      .pNext = &sg_props,
+   };
+   /* vk.properties is only filled when the wrapper lowers core 1.3, so ask
+    * the driver. */
+   physical_device->dispatch_table.GetPhysicalDeviceProperties2(
+      physical_device->dispatch_handle, &sg_props2);
    device->lower_constant_subgroup_add =
-      (physical_device->vk.properties.subgroupSupportedOperations &
-       VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+      (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
       debug_get_bool_option("WRAPPER_LOWER_CONSTANT_SUBGROUP_ADD",
          physical_device->driver_properties.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
    if (device->lower_constant_subgroup_add)
