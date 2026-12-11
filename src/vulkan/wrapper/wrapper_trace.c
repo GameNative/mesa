@@ -1,6 +1,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "wrapper_private.h"
 #include "wrapper_log.h"
@@ -12,6 +13,25 @@
 bool wrapper_trace_rendering;
 static int32_t trace_budget;
 
+/* Trace lines go to stderr like the WRAPPER_DIAG lines, and to the stderr
+ * saved before WRAPPER_DIAG moved it into a diag file, so a trace needs no
+ * other logging switch. */
+static void
+trace_write(const char *line, bool last)
+{
+   char buf[512];
+   int len = snprintf(buf, sizeof(buf), "[trace]: %s%s\n", line,
+                      last ? " (trace limit reached)" : "");
+   if (len <= 0)
+      return;
+   if (len >= (int)sizeof(buf))
+      len = sizeof(buf) - 1;
+   ssize_t r = write(STDERR_FILENO, buf, len);
+   if (wrapper_log_saved_stderr >= 0)
+      r = write(wrapper_log_saved_stderr, buf, len);
+   (void)r;
+}
+
 void
 wrapper_trace_init(void)
 {
@@ -22,8 +42,11 @@ wrapper_trace_init(void)
    const char *t = getenv("WRAPPER_TRACE");
    wrapper_trace_rendering = t && strstr(t, "rendering");
    trace_budget = debug_get_num_option("WRAPPER_TRACE_LINES", 300);
-   if (wrapper_trace_rendering)
-      write_to_logfile("rendering trace on, %d lines", "trace", trace_budget);
+   if (wrapper_trace_rendering) {
+      char line[64];
+      snprintf(line, sizeof(line), "rendering trace on, %d lines", trace_budget);
+      trace_write(line, false);
+   }
 }
 
 void
@@ -37,7 +60,7 @@ wrapper_trace(const char *fmt, ...)
    va_start(va, fmt);
    vsnprintf(line, sizeof(line), fmt, va);
    va_end(va);
-   write_to_logfile("%s%s", "trace", line, left ? "" : " (trace limit reached)");
+   trace_write(line, left == 0);
 }
 
 void
