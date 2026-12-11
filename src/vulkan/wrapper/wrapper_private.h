@@ -452,6 +452,7 @@ void wrapper_diag_append(const char *fmt, ...);
 bool wrapper_core13_wanted(const struct wrapper_physical_device *pdevice,
                            const char *engine_name);
 void wrapper_core13_init_physical_device(struct wrapper_physical_device *pdevice);
+void wrapper_query_descriptor_indexing_limits(struct wrapper_physical_device *pdevice);
 void wrapper_core13_fill_properties(struct wrapper_physical_device *pdevice,
                                     VkPhysicalDeviceProperties2 *props);
 void wrapper_format_properties3_from_legacy(struct wrapper_physical_device *pdevice,

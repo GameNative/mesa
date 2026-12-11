@@ -142,6 +142,18 @@ wrapper_query_base_properties(struct wrapper_physical_device *pdevice,
                                             (const VkBaseInStructure *)s);
 }
 
+void
+wrapper_query_descriptor_indexing_limits(struct wrapper_physical_device *pdevice)
+{
+   if (pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_2 &&
+       !pdevice->base_supported_extensions.EXT_descriptor_indexing)
+      return;
+   VkPhysicalDeviceDescriptorIndexingProperties s = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+   };
+   wrapper_query_base_properties(pdevice, (VkBaseOutStructure *)&s);
+}
+
 #define QUERY_IF(ext, type, stype)                                         \
    if (ext) {                                                              \
       type s = { .sType = stype };                                         \
