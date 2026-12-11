@@ -49,6 +49,11 @@ struct wrapper_physical_device {
    bool emulate_vertex_divisor;
    bool emulate_zero_divisor;
    bool emulate_depth_clip_enable;
+   bool emulate_maintenance6;
+   bool lower_load_op_none;
+   bool lower_store_op_none;
+   bool keep_subgroup_mask;
+   uint32_t fold_target_sets;
    char *resource_type;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
@@ -123,6 +128,9 @@ struct wrapper_device {
    bool device_fault_enabled;
    bool emulate_imageless_framebuffer;
    bool emulate_depth_clip_enable;
+   bool emulate_maintenance6;
+   bool lower_load_op_none;
+   bool lower_store_op_none;
 
    /* VK_KHR_push_descriptor emulation (for drivers lacking it, e.g. Mali r44).
     * Enabled when the app uses push descriptors and either the base driver

@@ -123,6 +123,13 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
          "VK_EXT_vertex_attribute_divisor";
    }
 
+   if (device->vk.enabled_extensions.KHR_load_store_op_none &&
+       !device->physical->base_supported_extensions.KHR_load_store_op_none &&
+       device->physical->base_supported_extensions.EXT_load_store_op_none &&
+       !device->vk.enabled_extensions.EXT_load_store_op_none) {
+      enable_extensions[(*enable_extension_count)++] = "VK_EXT_load_store_op_none";
+   }
+
    if (device->vk.enabled_extensions.EXT_rasterization_order_attachment_access &&
        !device->vk.enabled_extensions.ARM_rasterization_order_attachment_access &&
        !device->physical->base_supported_extensions.EXT_rasterization_order_attachment_access) {
@@ -247,6 +254,12 @@ static void process_pnext_chain(VkBaseInStructure *create_info, struct wrapper_p
              if (pdevice->base_supported_extensions.KHR_maintenance5)
                 break;
              WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMaintenance5Features from pNext chain");
+             unlink_vk_struct(create_info, &current, &prev);
+             continue;
+          case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_FEATURES:
+             if (pdevice->base_supported_extensions.KHR_maintenance6)
+                break;
+             WRAPPER_LOG(info, "Unlinking VkPhysicalDeviceMaintenance6Features from pNext chain");
              unlink_vk_struct(create_info, &current, &prev);
              continue;
           case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT:
@@ -609,12 +622,14 @@ wrapper_create_device_queue(struct wrapper_device *device,
 }
 
 static void
-wrapper_create_null_resources(struct wrapper_device *device)
+wrapper_create_null_buffer(struct wrapper_device *device)
 {
    const struct vk_device_dispatch_table *dt = &device->dispatch_table;
    VkDevice dev = device->dispatch_handle;
    VkPhysicalDeviceMemoryProperties *mp = &device->physical->memory_properties;
 
+   if (device->null_buffer != VK_NULL_HANDLE)
+      return;
    VkBufferCreateInfo bci = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
       .size = 65536,
@@ -631,19 +646,32 @@ wrapper_create_null_resources(struct wrapper_device *device)
    for (uint32_t i = 0; i < mp->memoryTypeCount; i++)
       if ((mr.memoryTypeBits & (1u << i)) &&
           (mp->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) { mt = i; break; }
-   if (mt == UINT32_MAX) return;
    VkMemoryAllocateInfo mai = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .allocationSize = mr.size, .memoryTypeIndex = mt,
    };
-   if (dt->AllocateMemory(dev, &mai, NULL, &device->null_buffer_memory) != VK_SUCCESS)
+   if (mt == UINT32_MAX ||
+       dt->AllocateMemory(dev, &mai, NULL, &device->null_buffer_memory) != VK_SUCCESS) {
+      dt->DestroyBuffer(dev, device->null_buffer, NULL);
+      device->null_buffer = VK_NULL_HANDLE;
       return;
+   }
    dt->BindBufferMemory(dev, device->null_buffer, device->null_buffer_memory, 0);
    void *ptr = NULL;
    if (dt->MapMemory(dev, device->null_buffer_memory, 0, VK_WHOLE_SIZE, 0, &ptr) == VK_SUCCESS) {
       memset(ptr, 0, mr.size);
       dt->UnmapMemory(dev, device->null_buffer_memory);
    }
+}
+
+static void
+wrapper_create_null_resources(struct wrapper_device *device)
+{
+   const struct vk_device_dispatch_table *dt = &device->dispatch_table;
+   VkDevice dev = device->dispatch_handle;
+   VkPhysicalDeviceMemoryProperties *mp = &device->physical->memory_properties;
+
+   wrapper_create_null_buffer(device);
 
    VkImageCreateInfo ici = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -1643,6 +1671,20 @@ if (pdf2 && pdf2->features.f) { \
       wrapper_create_null_resources(device);
    }
 
+   device->emulate_maintenance6 = physical_device->emulate_maintenance6 &&
+      device->vk.enabled_extensions.KHR_maintenance6;
+   if (device->emulate_maintenance6) {
+      WRAPPER_LOG(info, "Emulating VK_KHR_maintenance6: *2 commands are split per bind point, "
+                  "null index buffers bind a zeroed buffer");
+      wrapper_create_null_buffer(device);
+   }
+
+   device->lower_load_op_none = physical_device->lower_load_op_none &&
+      (device->vk.enabled_extensions.KHR_load_store_op_none ||
+       device->vk.enabled_extensions.EXT_load_store_op_none);
+   device->lower_store_op_none = device->lower_load_op_none &&
+      physical_device->lower_store_op_none;
+
    device->emulate_imageless_framebuffer =
       physical_device->emulate_imageless_framebuffer &&
       device->vk.enabled_extensions.KHR_imageless_framebuffer;
@@ -1835,6 +1877,33 @@ wrapper_BindBufferMemory(VkDevice _device,
    return VK_SUCCESS;
 }
 
+/* Without native maintenance6 the driver ignores VkBindMemoryStatus. It only
+ * reports the batch result, which every status gets. */
+static void
+wrapper_fill_bind_memory_status(uint32_t count, const void *infos, size_t stride,
+                                VkResult result)
+{
+   for (uint32_t i = 0; i < count; i++) {
+      const VkBaseInStructure *info =
+         (const VkBaseInStructure *)((const char *)infos + i * stride);
+      const VkBindMemoryStatus *status = vk_find_struct_const(info->pNext, BIND_MEMORY_STATUS);
+      if (status && status->pResult)
+         *status->pResult = result;
+   }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
+                         const VkBindImageMemoryInfo *pBindInfos)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkResult res = device->dispatch_table.BindImageMemory2(device->dispatch_handle,
+                                                          bindInfoCount, pBindInfos);
+   if (device->emulate_maintenance6)
+      wrapper_fill_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos), res);
+   return res;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindBufferMemory2(VkDevice _device,
                           uint32_t bindInfoCount,
@@ -1845,6 +1914,8 @@ wrapper_BindBufferMemory2(VkDevice _device,
 
    res = device->dispatch_table.BindBufferMemory2(device->dispatch_handle,
       bindInfoCount, pBindInfos);
+   if (device->emulate_maintenance6)
+      wrapper_fill_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos), res);
 
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to bind buffer memory2, res %d", res);
@@ -2557,8 +2628,16 @@ wrapper_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
-   if (buffer == VK_NULL_HANDLE && device->emulate_null_descriptor &&
-       device->null_buffer != VK_NULL_HANDLE) {
+   if (buffer == VK_NULL_HANDLE &&
+       !device->physical->base_supported_extensions.KHR_maintenance6) {
+      if (device->null_buffer == VK_NULL_HANDLE) {
+         static bool logged;
+         if (!logged) {
+            logged = true;
+            WRAPPER_LOG(error, "Null index buffer bound without a zeroed buffer to substitute");
+         }
+         return;
+      }
       buffer = device->null_buffer;
       offset = 0;
       size = VK_WHOLE_SIZE;
@@ -2821,6 +2900,8 @@ wrapper_CmdPushDescriptorSetKHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    if (!wcb->device->emulate_push_descriptor) {
+      if (wcb->device->fold_sets)
+         set = wrapper_fold_set_index(wcb->device, layout, set);
       wcb->device->dispatch_table.CmdPushDescriptorSetKHR(wcb->dispatch_handle,
          pipelineBindPoint, layout, set, descriptorWriteCount, pDescriptorWrites);
       return;
@@ -2878,6 +2959,8 @@ wrapper_CmdPushDescriptorSetWithTemplateKHR(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    if (!wcb->device->emulate_push_descriptor) {
+      if (wcb->device->fold_sets)
+         set = wrapper_fold_set_index(wcb->device, layout, set);
       wcb->device->dispatch_table.CmdPushDescriptorSetWithTemplateKHR(
          wcb->dispatch_handle, descriptorUpdateTemplate, layout, set, pData);
       return;
@@ -3133,6 +3216,122 @@ wrapper_CmdBindDescriptorSets(VkCommandBuffer commandBuffer, VkPipelineBindPoint
    wcb->device->dispatch_table.CmdBindDescriptorSets(wcb->dispatch_handle, pipelineBindPoint,
       layout, firstSet, descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
       pDynamicOffsets);
+}
+
+/* ---- VK_KHR_maintenance6 commands ----------------------------------------
+ * The *2 commands take shader stages instead of a bind point. They are split
+ * into one 1.0 command per bind point the stages touch, through the wrapper's
+ * own entry points so set folding, push descriptor emulation and push
+ * constant tracking still see them. A null layout is only valid with
+ * VK_NV_per_stage_descriptor_set, which the wrapper does not emulate, so it
+ * goes to the driver as is. */
+
+static uint32_t
+wrapper_bind_points_for_stages(VkShaderStageFlags stages, VkPipelineBindPoint points[3])
+{
+   uint32_t n = 0;
+   if (stages & (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_TASK_BIT_EXT |
+                 VK_SHADER_STAGE_MESH_BIT_EXT))
+      points[n++] = VK_PIPELINE_BIND_POINT_GRAPHICS;
+   if (stages & VK_SHADER_STAGE_COMPUTE_BIT)
+      points[n++] = VK_PIPELINE_BIND_POINT_COMPUTE;
+   if (stages & (VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+                 VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR |
+                 VK_SHADER_STAGE_INTERSECTION_BIT_KHR | VK_SHADER_STAGE_CALLABLE_BIT_KHR))
+      points[n++] = VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR;
+   return n;
+}
+
+static bool
+wrapper_m6_null_layout(struct wrapper_command_buffer *wcb, VkPipelineLayout layout)
+{
+   if (layout != VK_NULL_HANDLE)
+      return false;
+   if (wcb->device->emulate_maintenance6) {
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         WRAPPER_LOG(error, "maintenance6: dropping a command with a null pipeline layout");
+      }
+   }
+   return true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindDescriptorSets2KHR(VkCommandBuffer commandBuffer,
+                                  const VkBindDescriptorSetsInfo *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
+      if (!wcb->device->emulate_maintenance6)
+         wcb->device->dispatch_table.CmdBindDescriptorSets2KHR(wcb->dispatch_handle, pInfo);
+      return;
+   }
+   VkPipelineBindPoint points[3];
+   uint32_t n = wrapper_bind_points_for_stages(pInfo->stageFlags, points);
+   for (uint32_t i = 0; i < n; i++)
+      wrapper_CmdBindDescriptorSets(commandBuffer, points[i], pInfo->layout, pInfo->firstSet,
+                                    pInfo->descriptorSetCount, pInfo->pDescriptorSets,
+                                    pInfo->dynamicOffsetCount, pInfo->pDynamicOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+                             const VkPushConstantsInfo *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
+      if (!wcb->device->emulate_maintenance6)
+         wcb->device->dispatch_table.CmdPushConstants2KHR(wcb->dispatch_handle, pInfo);
+      return;
+   }
+   wrapper_CmdPushConstants(commandBuffer, pInfo->layout, pInfo->stageFlags,
+                            pInfo->offset, pInfo->size, pInfo->pValues);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushDescriptorSet2KHR(VkCommandBuffer commandBuffer,
+                                 const VkPushDescriptorSetInfo *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
+      if (!wcb->device->emulate_maintenance6)
+         wcb->device->dispatch_table.CmdPushDescriptorSet2KHR(wcb->dispatch_handle, pInfo);
+      return;
+   }
+   VkPipelineBindPoint points[3];
+   uint32_t n = wrapper_bind_points_for_stages(pInfo->stageFlags, points);
+   for (uint32_t i = 0; i < n; i++)
+      wrapper_CmdPushDescriptorSetKHR(commandBuffer, points[i], pInfo->layout, pInfo->set,
+                                      pInfo->descriptorWriteCount, pInfo->pDescriptorWrites);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
+                                             const VkPushDescriptorSetWithTemplateInfo *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (wrapper_m6_null_layout(wcb, pInfo->layout)) {
+      if (!wcb->device->emulate_maintenance6)
+         wcb->device->dispatch_table.CmdPushDescriptorSetWithTemplate2KHR(wcb->dispatch_handle,
+                                                                          pInfo);
+      return;
+   }
+   wrapper_CmdPushDescriptorSetWithTemplateKHR(commandBuffer, pInfo->descriptorUpdateTemplate,
+                                               pInfo->layout, pInfo->set, pInfo->pData);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
+                           VkDeviceSize offset, VkIndexType indexType)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (buffer == VK_NULL_HANDLE && wcb->device->emulate_maintenance6) {
+      wrapper_CmdBindIndexBuffer2KHR(commandBuffer, buffer, 0, VK_WHOLE_SIZE, indexType);
+      return;
+   }
+   wcb->device->dispatch_table.CmdBindIndexBuffer(wcb->dispatch_handle, buffer, offset,
+                                                  indexType);
 }
 
 static VkResult
@@ -3536,6 +3735,70 @@ wrapper_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 #define WRAPPER_DYNAMIC_MAX_ATTACHMENTS \
    (WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS * 2 + 2)
 
+/* LOAD keeps what NONE keeps. STORE rather than DONT_CARE, because a
+ * read-only attachment must come out of the pass unchanged. */
+static void
+wrapper_lower_none_ops(const struct wrapper_device *device, VkAttachmentLoadOp *load,
+                       VkAttachmentStoreOp *store)
+{
+   if (*load == VK_ATTACHMENT_LOAD_OP_NONE_KHR)
+      *load = VK_ATTACHMENT_LOAD_OP_LOAD;
+   if (device->lower_store_op_none && *store == VK_ATTACHMENT_STORE_OP_NONE)
+      *store = VK_ATTACHMENT_STORE_OP_STORE;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateRenderPass(VkDevice _device, const VkRenderPassCreateInfo *pCreateInfo,
+                         const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkRenderPassCreateInfo info = *pCreateInfo;
+   VkAttachmentDescription *attachments = NULL;
+
+   if (device->lower_load_op_none && info.attachmentCount) {
+      attachments = malloc(info.attachmentCount * sizeof(*attachments));
+      if (!attachments)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      memcpy(attachments, info.pAttachments, info.attachmentCount * sizeof(*attachments));
+      for (uint32_t i = 0; i < info.attachmentCount; i++) {
+         wrapper_lower_none_ops(device, &attachments[i].loadOp, &attachments[i].storeOp);
+         wrapper_lower_none_ops(device, &attachments[i].stencilLoadOp,
+                                &attachments[i].stencilStoreOp);
+      }
+      info.pAttachments = attachments;
+   }
+   VkResult r = device->dispatch_table.CreateRenderPass(device->dispatch_handle, &info,
+                                                        pAllocator, pRenderPass);
+   free(attachments);
+   return r;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_CreateRenderPass2(VkDevice _device, const VkRenderPassCreateInfo2 *pCreateInfo,
+                          const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   VkRenderPassCreateInfo2 info = *pCreateInfo;
+   VkAttachmentDescription2 *attachments = NULL;
+
+   if (device->lower_load_op_none && info.attachmentCount) {
+      attachments = malloc(info.attachmentCount * sizeof(*attachments));
+      if (!attachments)
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
+      memcpy(attachments, info.pAttachments, info.attachmentCount * sizeof(*attachments));
+      for (uint32_t i = 0; i < info.attachmentCount; i++) {
+         wrapper_lower_none_ops(device, &attachments[i].loadOp, &attachments[i].storeOp);
+         wrapper_lower_none_ops(device, &attachments[i].stencilLoadOp,
+                                &attachments[i].stencilStoreOp);
+      }
+      info.pAttachments = attachments;
+   }
+   VkResult r = device->dispatch_table.CreateRenderPass2(device->dispatch_handle, &info,
+                                                         pAllocator, pRenderPass);
+   free(attachments);
+   return r;
+}
+
 static const VkPipelineRenderingCreateInfo *
 wrapper_find_pipeline_rendering_info(const void *pNext)
 {
@@ -3679,6 +3942,29 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   VkRenderingInfo lowered_info;
+   VkRenderingAttachmentInfo lowered_colors[WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS];
+   VkRenderingAttachmentInfo lowered_depth, lowered_stencil;
+   if (device->lower_load_op_none &&
+       pRenderingInfo->colorAttachmentCount <= WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
+      lowered_info = *pRenderingInfo;
+      for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+         lowered_colors[i] = pRenderingInfo->pColorAttachments[i];
+         wrapper_lower_none_ops(device, &lowered_colors[i].loadOp, &lowered_colors[i].storeOp);
+      }
+      lowered_info.pColorAttachments = lowered_colors;
+      if (pRenderingInfo->pDepthAttachment) {
+         lowered_depth = *pRenderingInfo->pDepthAttachment;
+         wrapper_lower_none_ops(device, &lowered_depth.loadOp, &lowered_depth.storeOp);
+         lowered_info.pDepthAttachment = &lowered_depth;
+      }
+      if (pRenderingInfo->pStencilAttachment) {
+         lowered_stencil = *pRenderingInfo->pStencilAttachment;
+         wrapper_lower_none_ops(device, &lowered_stencil.loadOp, &lowered_stencil.storeOp);
+         lowered_info.pStencilAttachment = &lowered_stencil;
+      }
+      pRenderingInfo = &lowered_info;
+   }
 
    if (device->dispatch_table.CmdBeginRendering) {
       device->dispatch_table.CmdBeginRendering(wcb->dispatch_handle,

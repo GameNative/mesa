@@ -457,6 +457,28 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          supported_features->hostQueryReset = true;
       }
 
+      /* Subgroup operations used to be hidden from every client. Only the
+       * Qualcomm proprietary driver keeps that; elsewhere the driver's own
+       * subgroup support is reported. */
+      pdevice->keep_subgroup_mask = debug_get_bool_option("WRAPPER_HIDE_SUBGROUP_OPS",
+         pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
+      if (pdevice->keep_subgroup_mask)
+         WRAPPER_LOG(info, "Hiding subgroup operations");
+
+      /* With one fixed subgroup size, required sizes and full subgroups hold
+       * trivially. DXVK 3 requires both features but never sets the stage
+       * flags or required-size structs that depend on them. */
+      if (pdevice->emulate_vulkan13 && strstr(engine_name, "DXVK") &&
+          !pdevice->base_supported_extensions.EXT_subgroup_size_control &&
+          pdevice->vk.properties.subgroupSize &&
+          pdevice->vk.properties.minSubgroupSize == pdevice->vk.properties.maxSubgroupSize) {
+         WRAPPER_LOG(info, "Reporting subgroupSizeControl and computeFullSubgroups "
+                     "(fixed subgroup size %u)", pdevice->vk.properties.subgroupSize);
+         supported_features->subgroupSizeControl = true;
+         supported_features->computeFullSubgroups = true;
+         pdevice->vk.properties.requiredSubgroupSizeStages = 0;
+      }
+
       /* HACK: Specific prop drivers workarounds for Adreno and Mali GPUs */
       
       if (pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY) {
@@ -532,10 +554,11 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->vk.supported_extensions.EXT_extended_dynamic_state3 = false;
       }
 
-      /* zink needs VK_EXT_depth_clip_enable for GL_ARB_depth_clamp (GL 3.2).
-       * D3D clients fall back to depth clamp themselves. */
-      if (!strstr(engine_name, "DXVK") && !strstr(engine_name, "vkd3d") &&
-          !pdevice->base_supported_extensions.EXT_depth_clip_enable &&
+      /* zink needs VK_EXT_depth_clip_enable for GL_ARB_depth_clamp (GL 3.2) and
+       * DXVK 3 refuses adapters without it. vkd3d-proton maps D3D12 clip state
+       * to depthClampEnable on its own without the extension, which is the same
+       * mapping as this emulation. */
+      if (!pdevice->base_supported_extensions.EXT_depth_clip_enable &&
           pdevice->base_supported_features.depthClamp &&
           debug_get_bool_option("WRAPPER_EMULATE_DEPTH_CLIP_ENABLE", true)) {
          WRAPPER_LOG(info, "Emulating VK_EXT_depth_clip_enable with depthClampEnable");
@@ -582,10 +605,43 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       {
          bool is_d3d = strstr(engine_name, "DXVK") || strstr(engine_name, "vkd3d");
          if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance5) {
-            WRAPPER_LOG(info, "Faking VK_KHR_maintenance5 (base driver lacks it)");
+            WRAPPER_LOG(info, "Emulating VK_KHR_maintenance5 (base driver lacks it)");
             pdevice->vk.supported_extensions.KHR_maintenance5 = true;
-            if (strstr(engine_name, "DXVK"))
-               supported_features->maintenance5 = true;
+            supported_features->maintenance5 = true;
+         }
+
+         /* vkd3d-proton 3.2 and DXVK 3 refuse devices without maintenance6.
+          * Both only bind index buffers with VK_NULL_HANDLE and use the *2
+          * command variants, which the wrapper implements on top of the
+          * maintenance5 / 1.0 commands. */
+         if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance6 &&
+             pdevice->vk.supported_extensions.KHR_maintenance5 &&
+             debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE6", true)) {
+            WRAPPER_LOG(info, "Emulating VK_KHR_maintenance6 (base driver lacks it)");
+            pdevice->emulate_maintenance6 = true;
+            pdevice->vk.supported_extensions.KHR_maintenance6 = true;
+            supported_features->maintenance6 = true;
+         }
+      }
+
+      /* LOAD_OP_NONE and STORE_OP_NONE share their values across the KHR, EXT
+       * and core names, so a driver with only the EXT extension handles the
+       * KHR name once the EXT extension is enabled. Without either, NONE
+       * becomes LOAD/STORE: the attachment keeps its contents, at the cost of
+       * a load and a write-back the client asked to skip. */
+      if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
+          debug_get_bool_option("WRAPPER_EMULATE_LOAD_STORE_OP_NONE", true)) {
+         pdevice->vk.supported_extensions.KHR_load_store_op_none = true;
+         if (pdevice->base_supported_extensions.EXT_load_store_op_none) {
+            WRAPPER_LOG(info, "Exposing VK_EXT_load_store_op_none as VK_KHR_load_store_op_none");
+         } else {
+            pdevice->lower_load_op_none = true;
+            pdevice->lower_store_op_none =
+               pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_3 &&
+               !pdevice->base_supported_extensions.QCOM_render_pass_store_ops;
+            pdevice->vk.supported_extensions.EXT_load_store_op_none = true;
+            WRAPPER_LOG(info, "Emulating VK_KHR_load_store_op_none: LOAD_OP_NONE becomes LOAD%s",
+                        pdevice->lower_store_op_none ? ", STORE_OP_NONE becomes STORE" : "");
          }
       }
 
@@ -991,8 +1047,20 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       {
          VkPhysicalDeviceVulkan11Properties *vk11_prop =
               (VkPhysicalDeviceVulkan11Properties *)prop;
-         vk11_prop->subgroupSupportedOperations = 0;
-         vk11_prop->subgroupSupportedStages = 0;
+         if (pdevice->keep_subgroup_mask) {
+            vk11_prop->subgroupSupportedOperations = 0;
+            vk11_prop->subgroupSupportedStages = 0;
+         }
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES:
+      {
+         if (!pdevice->emulate_maintenance6)
+            break;
+         VkPhysicalDeviceMaintenance6Properties *m6 = (void *)prop;
+         m6->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+         m6->maxCombinedImageSamplerDescriptorCount = 3;
+         m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES:
@@ -1057,8 +1125,10 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       {
          VkPhysicalDeviceSubgroupProperties *subgroup_prop =
               (VkPhysicalDeviceSubgroupProperties *)prop;
-         subgroup_prop->supportedOperations = 0;
-         subgroup_prop->supportedStages = 0;
+         if (pdevice->keep_subgroup_mask) {
+            subgroup_prop->supportedOperations = 0;
+            subgroup_prop->supportedStages = 0;
+         }
          break;
       }
       default:
