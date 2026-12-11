@@ -145,6 +145,9 @@ struct wrapper_device {
     * lacks the extension or WRAPPER_EMULATE_PUSH_DESCRIPTOR forces it. */
    bool emulate_push_descriptor;
    bool cmdbuf_entry_barrier;
+   bool render_pass_barrier;
+   bool copy_barrier;
+   bool same_layout_barriers_as_memory;
    bool freeze_spec_constants;
    bool lower_constant_subgroup_add;
    uint32_t max_push_descriptors;

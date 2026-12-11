@@ -1624,6 +1624,21 @@ if (pdf2 && pdf2->features.f) { \
 
    device->cmdbuf_entry_barrier = debug_get_bool_option("WRAPPER_CMDBUF_ENTRY_BARRIER",
       physical_device->driver_properties.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
+   /* Diagnostics for DXVK 3's tiler path (render passes recorded into
+    * secondaries, same-layout image barriers kept as image barriers): a full
+    * barrier before every render pass in a primary, after every buffer to
+    * image copy, and same-layout image barriers turned into a memory barrier. */
+   device->render_pass_barrier = debug_get_bool_option("WRAPPER_RENDER_PASS_BARRIER", false);
+   device->copy_barrier = debug_get_bool_option("WRAPPER_COPY_BARRIER", false);
+   device->same_layout_barriers_as_memory =
+      debug_get_bool_option("WRAPPER_SAME_LAYOUT_BARRIERS_AS_MEMORY", false);
+   if (device->render_pass_barrier || device->copy_barrier ||
+       device->same_layout_barriers_as_memory)
+      WRAPPER_LOG(info, "Extra barriers:%s%s%s",
+                  device->render_pass_barrier ? " before render passes" : "",
+                  device->copy_barrier ? " after buffer to image copies" : "",
+                  device->same_layout_barriers_as_memory ?
+                     " same-layout image barriers as memory barriers" : "");
 
    /* Diagnostic: hand the driver modules with specialization constants
     * already applied, so its compiler sees plain constants. */
@@ -2679,6 +2694,19 @@ wrapper_lower_imageless_framebuffer(struct wrapper_command_buffer *wcb,
    return true;
 }
 
+static void
+wrapper_full_barrier(struct wrapper_command_buffer *wcb)
+{
+   VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+   };
+   wcb->device->dispatch_table.CmdPipelineBarrier(wcb->dispatch_handle,
+      VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+      0, 1, &barrier, 0, NULL, 0, NULL);
+}
+
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
                            const VkRenderPassBeginInfo *pRenderPassBegin,
@@ -2694,6 +2722,8 @@ wrapper_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
       begin.framebuffer = real;
    }
 
+   if (wcb->device->render_pass_barrier && !wcb->secondary)
+      wrapper_full_barrier(wcb);
    wcb->device->dispatch_table.CmdBeginRenderPass(wcb->dispatch_handle, &begin,
                                                   contents);
 }
@@ -2714,6 +2744,8 @@ wrapper_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
       begin.framebuffer = real;
    }
 
+   if (device->render_pass_barrier && !wcb->secondary)
+      wrapper_full_barrier(wcb);
    if (device->dispatch_table.CmdBeginRenderPass2)
       device->dispatch_table.CmdBeginRenderPass2(wcb->dispatch_handle, &begin,
                                                  pSubpassBeginInfo);
@@ -3771,16 +3803,8 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       wcb->device->dispatch_table.BeginCommandBuffer(wcb->dispatch_handle,
                                                      pBeginInfo);
    if (begin_result == VK_SUCCESS && wcb->device->cmdbuf_entry_barrier &&
-       !wcb->secondary) {
-      VkMemoryBarrier barrier = {
-         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-         .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-         .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-      };
-      wcb->device->dispatch_table.CmdPipelineBarrier(wcb->dispatch_handle,
-         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-         0, 1, &barrier, 0, NULL, 0, NULL);
-   }
+       !wcb->secondary)
+      wrapper_full_barrier(wcb);
    return begin_result;
 }
 
@@ -3950,8 +3974,39 @@ wrapper_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       pDependencyInfo = &capped_dep;
    }
 
+   const VkDependencyInfo *app_dep = pDependencyInfo;
+   VkDependencyInfo merged_dep;
+   VkMemoryBarrier2 merged_mem[pDependencyInfo->memoryBarrierCount + 1];
+   VkImageMemoryBarrier2 *kept = NULL;
+   if (wcb->device->same_layout_barriers_as_memory && pDependencyInfo->imageMemoryBarrierCount &&
+       (kept = malloc(pDependencyInfo->imageMemoryBarrierCount * sizeof(*kept)))) {
+      VkMemoryBarrier2 folded = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+      uint32_t n = 0;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++) {
+         const VkImageMemoryBarrier2 *b = &pDependencyInfo->pImageMemoryBarriers[i];
+         if (b->oldLayout == b->newLayout && b->srcQueueFamilyIndex == b->dstQueueFamilyIndex) {
+            folded.srcStageMask |= b->srcStageMask;
+            folded.srcAccessMask |= b->srcAccessMask;
+            folded.dstStageMask |= b->dstStageMask;
+            folded.dstAccessMask |= b->dstAccessMask;
+         } else {
+            kept[n++] = *b;
+         }
+      }
+      merged_dep = *pDependencyInfo;
+      memcpy(merged_mem, pDependencyInfo->pMemoryBarriers,
+             pDependencyInfo->memoryBarrierCount * sizeof(*merged_mem));
+      if (folded.srcStageMask | folded.dstStageMask)
+         merged_mem[merged_dep.memoryBarrierCount++] = folded;
+      merged_dep.pMemoryBarriers = merged_mem;
+      merged_dep.imageMemoryBarrierCount = n;
+      merged_dep.pImageMemoryBarriers = kept;
+      pDependencyInfo = &merged_dep;
+   }
+
    wrapper_pipeline_barrier2(wcb, pDependencyInfo);
-   wrapper_bcn_hq_barriers2(wcb, pDependencyInfo);
+   wrapper_bcn_hq_barriers2(wcb, app_dep);
+   free(kept);
    wrapper_cap_free(capped, stack);
 }
 
@@ -4197,6 +4252,8 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       pRenderingInfo = &lowered_info;
    }
 
+   if (device->render_pass_barrier && !wcb->secondary)
+      wrapper_full_barrier(wcb);
    if (device->dispatch_table.CmdBeginRendering) {
       device->dispatch_table.CmdBeginRendering(wcb->dispatch_handle,
                                                 pRenderingInfo);
@@ -6519,10 +6576,14 @@ wrapper_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
    if (!wi || !wb || !is_emulated_bcn(device->physical, format)) {
       device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
          srcBuffer, dstImage, dstLayout, regionCount, pRegions);
+      if (device->copy_barrier)
+         wrapper_full_barrier(wcb);
       return;
    }
 
    wrapper_bcn_do_copy(wcb, device, wb, wi, dstLayout, regionCount, pRegions);
+   if (device->copy_barrier)
+      wrapper_full_barrier(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -6543,6 +6604,8 @@ wrapper_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    if (!wi || !wb || !is_emulated_bcn(device->physical, format)) {
       device->dispatch_table.CmdCopyBufferToImage2(wcb->dispatch_handle, pInfo);
+      if (device->copy_barrier)
+         wrapper_full_barrier(wcb);
       return;
    }
 
@@ -6561,6 +6624,8 @@ wrapper_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
 
    wrapper_bcn_do_copy(wcb, device, wb, wi, pInfo->dstImageLayout,
       pInfo->regionCount, regions);
+   if (device->copy_barrier)
+      wrapper_full_barrier(wcb);
 }
 
 VKAPI_ATTR void VKAPI_CALL 
