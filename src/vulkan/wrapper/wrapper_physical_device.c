@@ -390,19 +390,32 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->dispatch_table.GetPhysicalDeviceProperties2(
          pdevice->dispatch_handle, &pdevice->properties2);
 
-      /* Only DXVK needs the raised limit; vkd3d-proton works within the real
-       * one. The raised limit is not real storage: DXVK's independent GPL
-       * layouts push 224 bytes and overrun the driver's command buffer. */
+      /* DXVK requires 256 bytes of push constants. vkd3d-proton sizes its root
+       * signatures to the real limit, so it keeps that. Layouts that do not fit
+       * the driver get their push constants from a uniform buffer the wrapper
+       * owns (wrapper_push_ubo.c); with WRAPPER_EMULATE_PUSH_CONSTANTS=0 the
+       * bytes past the driver limit are dropped instead. */
       const char *engine = pdevice->instance->vk.app_info.engine_name;
-      pdevice->raises_push_constant_limit =
-         pdevice->driver_properties.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY &&
-         pdevice->properties2.properties.limits.maxPushConstantsSize < 256 &&
+      const VkPhysicalDeviceLimits *pc_limits = &pdevice->properties2.properties.limits;
+      pdevice->raises_push_constant_limit = pc_limits->maxPushConstantsSize < 256 &&
          !(engine && strstr(engine, "vkd3d"));
-      if (pdevice->raises_push_constant_limit &&
-          pdevice->vk.supported_extensions.EXT_graphics_pipeline_library) {
-         WRAPPER_LOG(info, "Hiding VK_EXT_graphics_pipeline_library: the driver stores only %u bytes of push constants",
-                     pdevice->properties2.properties.limits.maxPushConstantsSize);
-         pdevice->vk.supported_extensions.EXT_graphics_pipeline_library = false;
+      pdevice->emulate_push_constants = pdevice->raises_push_constant_limit &&
+         pc_limits->maxBoundDescriptorSets > 1 &&
+         debug_get_bool_option("WRAPPER_EMULATE_PUSH_CONSTANTS", true);
+      if (pdevice->raises_push_constant_limit) {
+         /* Library pipelines and descriptor buffers cannot take the wrapper's
+          * uniform buffer set. */
+         if (pdevice->vk.supported_extensions.EXT_graphics_pipeline_library) {
+            WRAPPER_LOG(info, "Hiding VK_EXT_graphics_pipeline_library: the driver stores only %u bytes of push constants",
+                        pc_limits->maxPushConstantsSize);
+            pdevice->vk.supported_extensions.EXT_graphics_pipeline_library = false;
+         }
+         if (pdevice->emulate_push_constants) {
+            pdevice->vk.supported_extensions.EXT_descriptor_buffer = false;
+            /* 8/16-bit members of a uniform block need other features. */
+            supported_features->storagePushConstant8 = false;
+            supported_features->storagePushConstant16 = false;
+         }
       }
 
       /* Raising the reported core version above the base ICD requires
@@ -875,9 +888,10 @@ wrapper_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
       pProperties->apiVersion = api_version;
    if (pdevice->fold_sets)
       pProperties->limits.maxBoundDescriptorSets = pdevice->fold_target_sets;
+   else if (pdevice->emulate_push_constants)
+      pProperties->limits.maxBoundDescriptorSets--;
 
-   /* See wrapper_GetPhysicalDeviceProperties2: bump push constant size to the
-    * DXVK-required minimum on Xclipse. */
+   /* See wrapper_GetPhysicalDeviceProperties2. */
    if (pdevice->raises_push_constant_limit)
       pProperties->limits.maxPushConstantsSize = 256;
 }
@@ -961,13 +975,12 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       pProperties->properties.apiVersion = api_version;
    if (pdevice->fold_sets)
       pProperties->properties.limits.maxBoundDescriptorSets = pdevice->fold_target_sets;
+   else if (pdevice->emulate_push_constants)
+      pProperties->properties.limits.maxBoundDescriptorSets--;
 
    /* DXVK 2.6+ requires maxPushConstantsSize >= 256 (its unified "push data"
-    * model) and skips the adapter otherwise. Xclipse reports less; the RDNA
-    * hardware underneath handles 256 (desktop AMD reports it), Samsung's driver
-    * just reports conservatively -- bump it so DXVK proceeds. NOTE: unlike the
-    * extension fakes, this is a real driver limit; if the driver enforces it in
-    * vkCreatePipelineLayout this will surface as pipeline-creation failures. */
+    * model) and skips the adapter otherwise. Layouts past the driver's own
+    * limit are emulated, see wrapper_push_ubo.c. */
    if (pdevice->raises_push_constant_limit)
       pProperties->properties.limits.maxPushConstantsSize = 256;
 

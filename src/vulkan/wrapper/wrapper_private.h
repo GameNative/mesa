@@ -44,6 +44,7 @@ struct wrapper_physical_device {
    bool emulate_imageless_framebuffer;
    bool emulate_vulkan13;
    bool raises_push_constant_limit;
+   bool emulate_push_constants;
    bool lower_int64;
    bool fold_sets;
    bool emulate_vertex_divisor;
@@ -131,6 +132,13 @@ struct wrapper_device {
    bool emulate_maintenance6;
    bool lower_load_op_none;
    bool lower_store_op_none;
+
+   /* Push constants past the driver limit, see wrapper_push_ubo.c. */
+   bool emulate_push_constants;
+   simple_mtx_t pc_mutex;
+   struct hash_table_u64 *pc_layout_table;
+   struct hash_table_u64 *pc_pipeline_table;
+   VkDescriptorSetLayout pc_set_layout;
 
    /* VK_KHR_push_descriptor emulation (for drivers lacking it, e.g. Mali r44).
     * Enabled when the app uses push descriptors and either the base driver
@@ -358,6 +366,19 @@ struct wrapper_command_buffer {
    uint32_t vb_valid;
    uint32_t divisor_saved_strides[32];
    uint32_t divisor_saved_valid;
+   /* Push constant emulation: the application's push constants, the layout of
+    * the bound emulated pipeline per bind point (graphics, compute) and the
+    * upload buffers of this command buffer. */
+   uint8_t pc_data[256];
+   VkPipelineLayout pc_layout[2];
+   uint8_t pc_dirty;
+   uint8_t pc_rebind;
+   VkDescriptorSet pc_set[2];
+   uint32_t pc_offset[2];
+   struct wrapper_pc_chunk *pc_chunks;
+   uint32_t pc_chunk_count;
+   uint32_t pc_chunk;
+   uint32_t pc_used;
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -474,6 +495,30 @@ bool wrapper_fold_create_pipeline_layout(struct wrapper_device *device,
                                          VkPipelineLayout *out, VkResult *result);
 void wrapper_fold_destroy_pipeline_layout(struct wrapper_device *device, VkPipelineLayout layout);
 bool wrapper_fold_layout_folded(struct wrapper_device *device, VkPipelineLayout layout);
+void wrapper_push_ubo_init(struct wrapper_device *device);
+void wrapper_push_ubo_finish(struct wrapper_device *device);
+bool wrapper_push_ubo_create_pipeline_layout(struct wrapper_device *device,
+                                             const VkPipelineLayoutCreateInfo *info,
+                                             const VkAllocationCallbacks *alloc,
+                                             VkPipelineLayout *out, VkResult *result);
+void wrapper_push_ubo_destroy_pipeline_layout(struct wrapper_device *device,
+                                              VkPipelineLayout layout);
+bool wrapper_push_ubo_layout(struct wrapper_device *device, VkPipelineLayout layout);
+uint32_t wrapper_layout_set_index(struct wrapper_device *device, VkPipelineLayout layout,
+                                  uint32_t set);
+uint32_t *wrapper_push_ubo_rewrite_spirv(const uint32_t *code, size_t words,
+                                         size_t *out_words);
+void wrapper_push_ubo_note_pipeline(struct wrapper_device *device, VkPipeline pipeline,
+                                    VkPipelineLayout layout);
+void wrapper_push_ubo_forget_pipeline(struct wrapper_device *device, VkPipeline pipeline);
+void wrapper_push_ubo_bind_pipeline(struct wrapper_command_buffer *wcb,
+                                    VkPipelineBindPoint bind_point, VkPipeline pipeline);
+bool wrapper_push_ubo_push(struct wrapper_command_buffer *wcb, VkPipelineLayout layout,
+                           uint32_t offset, uint32_t size, const void *values);
+void wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point);
+void wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb);
+void wrapper_push_ubo_free(struct wrapper_command_buffer *wcb);
+
 uint32_t wrapper_fold_set_index(struct wrapper_device *device, VkPipelineLayout layout,
                                 uint32_t set);
 uint32_t *wrapper_fold_remap_spirv(struct wrapper_device *device, VkPipelineLayout layout,
