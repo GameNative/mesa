@@ -5,8 +5,9 @@
 extern "C" {
 #endif
 
-void
-remove_ClipDistance(uint32_t *pCode, size_t *codeSize);
+/* Returns a malloc'ed copy without clip distance writes, or NULL. */
+uint32_t *
+remove_ClipDistance(const uint32_t *pCode, size_t *codeSize);
 
 void
 patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, uint32_t codeSize);

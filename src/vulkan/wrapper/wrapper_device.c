@@ -5568,8 +5568,16 @@ wrapper_patch_spirv(struct wrapper_device *device, const void *code, size_t *siz
    memcpy(patched, code, *size);
    if (!wrapper_no_patch_OpConstComp)
       patch_OpConstantComposite_to_OpSpecConstantComposite(patched, *size / sizeof(uint32_t));
-   if (!wrapper_no_remove_clip_distance)
-      remove_ClipDistance(patched, size);
+   if (!wrapper_no_remove_clip_distance &&
+       !device->physical->base_supported_features.shaderClipDistance) {
+      size_t stripped_size = *size;
+      uint32_t *stripped = remove_ClipDistance(patched, &stripped_size);
+      if (stripped) {
+         free(patched);
+         patched = stripped;
+         *size = stripped_size;
+      }
+   }
    return patched;
 }
 
@@ -5706,7 +5714,7 @@ wrapper_CreateShaderModule(VkDevice _device,
 
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
-   
+
    VkResult result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
    if (result == VK_SUCCESS && wrapper_tracks_shader_code(device))
