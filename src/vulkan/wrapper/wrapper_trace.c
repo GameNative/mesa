@@ -52,6 +52,8 @@ wrapper_trace_init(void)
 void
 wrapper_trace(const char *fmt, ...)
 {
+   if (p_atomic_read(&trace_budget) <= 0)
+      return;
    int32_t left = p_atomic_dec_return(&trace_budget);
    if (left < 0)
       return;
