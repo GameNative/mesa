@@ -114,6 +114,7 @@ wrapper_files = files(
   'wrapper_device.c',
   'wrapper_core13.c',
   'wrapper_spirv_lower.c',
+  'wrapper_spirv_fixups.c',
   'wrapper_set_fold.c',
   'wrapper_push_ubo.c',
   'wrapper_dynamic_stride.c',

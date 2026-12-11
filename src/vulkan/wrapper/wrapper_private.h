@@ -145,6 +145,7 @@ struct wrapper_device {
     * lacks the extension or WRAPPER_EMULATE_PUSH_DESCRIPTOR forces it. */
    bool emulate_push_descriptor;
    bool cmdbuf_entry_barrier;
+   bool lower_constant_subgroup_add;
    uint32_t max_push_descriptors;
    simple_mtx_t push_mutex;
    struct hash_table_u64 *push_dsl_table;       /* VkDescriptorSetLayout -> wrapper_push_dsl */

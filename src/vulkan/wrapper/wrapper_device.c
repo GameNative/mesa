@@ -9,6 +9,7 @@
 #include "wrapper_bcn_gpu.h"
 #include "spirv_patcher.hpp"
 #include "wrapper_spirv_lower.h"
+#include "wrapper_spirv_fixups.h"
 #include "util/ralloc.h"
 #include "vk_enum_to_str.h"
 #include "wrapper_entrypoints.h"
@@ -1631,6 +1632,18 @@ if (pdf2 && pdf2->features.f) { \
 
    device->cmdbuf_entry_barrier = debug_get_bool_option("WRAPPER_CMDBUF_ENTRY_BARRIER",
       physical_device->driver_properties.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
+
+   /* The PowerVR proprietary compiler returns the subgroup size times c for a
+    * subgroup add of a constant c when fewer lanes are active (64 threads in a
+    * 128-wide subgroup give 128 for WaveActiveSum(1)); the ballot bit count of
+    * the same lanes is right. */
+   device->lower_constant_subgroup_add =
+      (physical_device->vk.properties.subgroupSupportedOperations &
+       VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+      debug_get_bool_option("WRAPPER_LOWER_CONSTANT_SUBGROUP_ADD",
+         physical_device->driver_properties.driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
+   if (device->lower_constant_subgroup_add)
+      WRAPPER_LOG(info, "Computing subgroup adds of constants from a ballot bit count");
 
    VkPhysicalDeviceTextureCompressionASTCHDRFeatures astc_hdr_features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES,
@@ -4413,7 +4426,8 @@ static bool
 wrapper_lowers_inline_shaders(const struct wrapper_device *device)
 {
    return wrapper_lowers_maintenance5(device) || wrapper_patches_spirv(device) ||
-          wrapper_tracks_shader_code(device) || wrapper_lowers_core13(device);
+          wrapper_tracks_shader_code(device) || wrapper_lowers_core13(device) ||
+          device->lower_constant_subgroup_add;
 }
 
 static void
@@ -5744,6 +5758,26 @@ wrapper_lower_spirv(struct wrapper_device *device, const uint32_t *code, size_t 
    return NULL;
 }
 
+static uint32_t *
+wrapper_fix_subgroup_spirv(struct wrapper_device *device, const uint32_t *code, size_t *size)
+{
+   if (!device->lower_constant_subgroup_add)
+      return NULL;
+   size_t words = 0;
+   unsigned count = 0;
+   uint32_t *fixed = wrapper_spirv_lower_constant_subgroup_add(code, *size / 4, &words, &count);
+   if (fixed) {
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         WRAPPER_LOG(info, "Rewrote %u subgroup add(s) of a constant as a ballot bit count "
+                     "(WRAPPER_LOWER_CONSTANT_SUBGROUP_ADD=0 turns this off)", count);
+      }
+      *size = words * 4;
+   }
+   return fixed;
+}
+
 /* shaderInt64 is reported for DXVK without driver support: DXVK 3.2 only
  * emits 64-bit integers for UAV counter and constant buffer addresses when
  * storage buffer alignment is 4 or the driver is AMD's. Say once if a shader
@@ -5835,6 +5869,10 @@ wrapper_CreateShaderModule(VkDevice _device,
    uint32_t *patched = wrapper_patch_spirv(device, create_info.pCode, &create_info.codeSize);
    if (patched)
       create_info.pCode = patched;
+   uint32_t *subgroup_fixed = wrapper_fix_subgroup_spirv(device, create_info.pCode,
+                                                         &create_info.codeSize);
+   if (subgroup_fixed)
+      create_info.pCode = subgroup_fixed;
 
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
@@ -5845,6 +5883,7 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (result == VK_SUCCESS && wrapper_tracks_shader_code(device))
       wrapper_stride_note_module(device, *pShaderModule, create_info.pCode,
                                  create_info.codeSize);
+   free(subgroup_fixed);
    free(patched);
    free(lowered);
    free(int64_code);
@@ -5866,7 +5905,8 @@ wrapper_CreateShadersEXT(VkDevice _device, uint32_t createInfoCount,
       if (pCreateInfos[i].codeType == VK_SHADER_CODE_TYPE_SPIRV_EXT)
          bcn_scan_shader(pCreateInfos[i].pCode, pCreateInfos[i].codeSize);
 
-   if ((wrapper_patches_spirv(device) || wrapper_lowers_core13(device)) && createInfoCount) {
+   if ((wrapper_patches_spirv(device) || wrapper_lowers_core13(device) ||
+        device->lower_constant_subgroup_add) && createInfoCount) {
       infos = malloc(createInfoCount * sizeof(*infos));
       patched = calloc(createInfoCount, sizeof(*patched));
       lowered = calloc(createInfoCount, sizeof(*lowered));
@@ -5886,6 +5926,12 @@ wrapper_CreateShadersEXT(VkDevice _device, uint32_t createInfoCount,
          patched[i] = wrapper_patch_spirv(device, infos[i].pCode, &infos[i].codeSize);
          if (patched[i])
             infos[i].pCode = patched[i];
+         uint32_t *fixed = wrapper_fix_subgroup_spirv(device, infos[i].pCode, &infos[i].codeSize);
+         if (fixed) {
+            free(patched[i]);
+            patched[i] = fixed;
+            infos[i].pCode = fixed;
+         }
       }
       pCreateInfos = infos;
    }
