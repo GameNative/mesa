@@ -18,6 +18,7 @@
 /* Limit advertised for emulated VK_KHR_push_descriptor. 32 is the common
  * hardware value and comfortably covers what vkd3d/DXVK push. */
 #define WRAPPER_MAX_PUSH_DESCRIPTORS 32
+#define WRAPPER_NULL_BUFFER_SIZE (64 * 1024)
 
 extern const struct vk_instance_extension_table wrapper_instance_extensions;
 extern const struct vk_device_extension_table wrapper_device_extensions;
@@ -144,6 +145,7 @@ struct wrapper_device {
     * Enabled when the app uses push descriptors and either the base driver
     * lacks the extension or WRAPPER_EMULATE_PUSH_DESCRIPTOR forces it. */
    bool emulate_push_descriptor;
+   bool track_templates;                 /* push_template_table + push_mutex live */
    bool cmdbuf_entry_barrier;
    bool lower_constant_subgroup_add;
    uint32_t max_push_descriptors;
@@ -152,13 +154,22 @@ struct wrapper_device {
    struct hash_table_u64 *push_pl_table;        /* VkPipelineLayout -> wrapper_push_pl */
    struct hash_table_u64 *push_template_table;  /* VkDescriptorUpdateTemplate -> wrapper_push_template */
 
+   /* Null descriptor stand-ins. Read-only types use null_buffer, null_image
+    * and null_buffer_view; storage types get their own objects, so a write
+    * through a null UAV never shows up in a null read. */
    VkBuffer null_buffer;
    VkDeviceMemory null_buffer_memory;
+   VkBuffer null_sink_buffer;
+   VkDeviceMemory null_sink_memory;
    VkImage null_image;
    VkDeviceMemory null_image_memory;
    VkImageView null_image_view;
+   VkImage null_storage_image;
+   VkDeviceMemory null_storage_memory;
+   VkImageView null_storage_view;
    VkSampler null_sampler;
    VkBufferView null_buffer_view;
+   VkBufferView null_storage_buffer_view;
 
    /* BC decode/encode and ASTC encode compute shaders, lazily initialized. */
    simple_mtx_t bcn_gpu_mutex;
@@ -419,6 +430,9 @@ struct wrapper_push_template {         /* per VkDescriptorUpdateTemplate */
    VkPipelineBindPoint bind_point;
    VkPipelineLayout pipeline_layout;
    uint32_t set;
+   uint32_t entry_count;
+   VkDescriptorUpdateTemplateEntry *entries;
+   size_t data_size;
 };
 
 struct wrapper_image_view {
