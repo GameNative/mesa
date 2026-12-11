@@ -2419,13 +2419,90 @@ wrapper_fill_bind_memory_status(uint32_t count, const void *infos, size_t stride
    }
 }
 
+union wrapper_bind_info_node {
+   VkBaseOutStructure base_out;
+   VkBindBufferMemoryDeviceGroupInfo buffer_group;
+   VkBindImageMemoryDeviceGroupInfo image_group;
+   VkBindImageMemorySwapchainInfoKHR swapchain;
+   VkBindImagePlaneMemoryInfo plane;
+};
+
+static size_t
+wrapper_bind_info_node_size(VkStructureType type)
+{
+   switch (type) {
+   case VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO:
+      return sizeof(VkBindBufferMemoryDeviceGroupInfo);
+   case VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO:
+      return sizeof(VkBindImageMemoryDeviceGroupInfo);
+   case VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR:
+      return sizeof(VkBindImageMemorySwapchainInfoKHR);
+   case VK_STRUCTURE_TYPE_BIND_IMAGE_PLANE_MEMORY_INFO:
+      return sizeof(VkBindImagePlaneMemoryInfo);
+   default:
+      return 0;
+   }
+}
+
+#define WRAPPER_BIND_INFO_MAX_NODES 4
+
+/* A copy of the bind infos without VkBindMemoryStatus, which a driver without
+ * maintenance6 does not know, or NULL when no info has one. The structs in
+ * front of it in a chain are copied so their pNext can skip it. */
+static void *
+wrapper_strip_bind_memory_status(uint32_t count, const void *infos, size_t stride)
+{
+   bool any = false;
+   for (uint32_t i = 0; i < count && !any; i++) {
+      const VkBaseInStructure *info =
+         (const VkBaseInStructure *)((const char *)infos + i * stride);
+      any = vk_find_struct_const(info->pNext, BIND_MEMORY_STATUS) != NULL;
+   }
+   if (!any)
+      return NULL;
+
+   size_t nodes_at = align_uintptr(count * stride, _Alignof(union wrapper_bind_info_node));
+   uint8_t *copy = malloc(nodes_at + count * WRAPPER_BIND_INFO_MAX_NODES *
+                          sizeof(union wrapper_bind_info_node));
+   if (!copy)
+      return NULL;
+   memcpy(copy, infos, count * stride);
+   union wrapper_bind_info_node *nodes = (union wrapper_bind_info_node *)(copy + nodes_at);
+   for (uint32_t i = 0; i < count; i++) {
+      VkBaseOutStructure *prev = (VkBaseOutStructure *)(copy + i * stride);
+      union wrapper_bind_info_node *slot = &nodes[i * WRAPPER_BIND_INFO_MAX_NODES];
+      uint32_t used = 0;
+      for (const VkBaseInStructure *s = (const VkBaseInStructure *)prev->pNext; s;
+           s = s->pNext) {
+         if (s->sType == VK_STRUCTURE_TYPE_BIND_MEMORY_STATUS) {
+            prev->pNext = (VkBaseOutStructure *)s->pNext;
+            continue;
+         }
+         size_t size = wrapper_bind_info_node_size(s->sType);
+         if (!size || used == WRAPPER_BIND_INFO_MAX_NODES) {
+            /* Unknown struct: the rest of the chain goes to the driver as is. */
+            prev->pNext = (VkBaseOutStructure *)s;
+            break;
+         }
+         memcpy(&slot[used], s, size);
+         prev->pNext = &slot[used].base_out;
+         prev = &slot[used++].base_out;
+      }
+   }
+   return copy;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
                          const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   void *stripped = device->emulate_maintenance6
+      ? wrapper_strip_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos))
+      : NULL;
    VkResult res = device->dispatch_table.BindImageMemory2(device->dispatch_handle,
-                                                          bindInfoCount, pBindInfos);
+      bindInfoCount, stripped ? stripped : pBindInfos);
+   free(stripped);
    if (device->emulate_maintenance6)
       wrapper_fill_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos), res);
    return res;
@@ -2439,8 +2516,12 @@ wrapper_BindBufferMemory2(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult res;
 
+   void *stripped = device->emulate_maintenance6
+      ? wrapper_strip_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos))
+      : NULL;
    res = device->dispatch_table.BindBufferMemory2(device->dispatch_handle,
-      bindInfoCount, pBindInfos);
+      bindInfoCount, stripped ? stripped : pBindInfos);
+   free(stripped);
    if (device->emulate_maintenance6)
       wrapper_fill_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos), res);
 
@@ -3183,6 +3264,7 @@ wrapper_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer,
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    struct wrapper_device *device = wcb->device;
 
+   wcb->null_index_size = 0;
    if (buffer == VK_NULL_HANDLE &&
        !device->physical->base_supported_extensions.KHR_maintenance6) {
       if (device->null_buffer == VK_NULL_HANDLE) {
@@ -3196,6 +3278,8 @@ wrapper_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer buffer,
       buffer = device->null_buffer;
       offset = 0;
       size = VK_WHOLE_SIZE;
+      wcb->null_index_size = indexType == VK_INDEX_TYPE_UINT32 ? 4 :
+                             indexType == VK_INDEX_TYPE_UINT16 ? 2 : 1;
    }
 
    if (device->dispatch_table.CmdBindIndexBuffer2)
@@ -3979,6 +4063,7 @@ wrapper_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
       wrapper_CmdBindIndexBuffer2KHR(commandBuffer, buffer, 0, VK_WHOLE_SIZE, indexType);
       return;
    }
+   wcb->null_index_size = 0;
    wcb->device->dispatch_table.CmdBindIndexBuffer(wcb->dispatch_handle, buffer, offset,
                                                   indexType);
 }
@@ -4160,6 +4245,7 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (wcb->device->emulate_push_descriptor)
       wrapper_push_pool_reset_all(wcb);
    wcb->trace_draws = 0;
+   wcb->null_index_size = 0;
 
    VkCommandBufferBeginInfo legacy_begin;
    VkCommandBufferInheritanceInfo legacy_inheritance;
@@ -4413,6 +4499,18 @@ wrapper_lower_none_ops(const struct wrapper_device *device, VkAttachmentLoadOp *
       *store = VK_ATTACHMENT_STORE_OP_STORE;
 }
 
+/* LOAD is invalid with an UNDEFINED initial layout; the contents are
+ * undefined either way, so DONT_CARE is the same pass. */
+static void
+wrapper_lower_none_attachment(const struct wrapper_device *device, VkImageLayout initial,
+                              VkAttachmentLoadOp *load, VkAttachmentStoreOp *store)
+{
+   if (device->lower_load_op_none && *load == VK_ATTACHMENT_LOAD_OP_NONE_KHR &&
+       initial == VK_IMAGE_LAYOUT_UNDEFINED)
+      *load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+   wrapper_lower_none_ops(device, load, store);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateRenderPass(VkDevice _device, const VkRenderPassCreateInfo *pCreateInfo,
                          const VkAllocationCallbacks *pAllocator, VkRenderPass *pRenderPass)
@@ -4427,9 +4525,11 @@ wrapper_CreateRenderPass(VkDevice _device, const VkRenderPassCreateInfo *pCreate
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       memcpy(attachments, info.pAttachments, info.attachmentCount * sizeof(*attachments));
       for (uint32_t i = 0; i < info.attachmentCount; i++) {
-         wrapper_lower_none_ops(device, &attachments[i].loadOp, &attachments[i].storeOp);
-         wrapper_lower_none_ops(device, &attachments[i].stencilLoadOp,
-                                &attachments[i].stencilStoreOp);
+         wrapper_lower_none_attachment(device, attachments[i].initialLayout,
+                                       &attachments[i].loadOp, &attachments[i].storeOp);
+         wrapper_lower_none_attachment(device, attachments[i].initialLayout,
+                                       &attachments[i].stencilLoadOp,
+                                       &attachments[i].stencilStoreOp);
       }
       info.pAttachments = attachments;
    }
@@ -4453,9 +4553,11 @@ wrapper_CreateRenderPass2(VkDevice _device, const VkRenderPassCreateInfo2 *pCrea
          return VK_ERROR_OUT_OF_HOST_MEMORY;
       memcpy(attachments, info.pAttachments, info.attachmentCount * sizeof(*attachments));
       for (uint32_t i = 0; i < info.attachmentCount; i++) {
-         wrapper_lower_none_ops(device, &attachments[i].loadOp, &attachments[i].storeOp);
-         wrapper_lower_none_ops(device, &attachments[i].stencilLoadOp,
-                                &attachments[i].stencilStoreOp);
+         wrapper_lower_none_attachment(device, attachments[i].initialLayout,
+                                       &attachments[i].loadOp, &attachments[i].storeOp);
+         wrapper_lower_none_attachment(device, attachments[i].initialLayout,
+                                       &attachments[i].stencilLoadOp,
+                                       &attachments[i].stencilStoreOp);
       }
       info.pAttachments = attachments;
    }
@@ -5539,6 +5641,23 @@ wrapper_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                        int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   /* Every index of a null index buffer is zero, so a draw past the end of
+    * the zero buffer is the same draw split into in-range parts. Parts are a
+    * multiple of 96 indices, so list topologies and patch sizes that divide
+    * 96 keep whole primitives. */
+   if (wcb->null_index_size) {
+      uint32_t part = WRAPPER_NULL_BUFFER_SIZE / wcb->null_index_size;
+      part -= part % 96;
+      if ((uint64_t)firstIndex + indexCount > part) {
+         while (indexCount) {
+            uint32_t n = MIN2(indexCount, part);
+            wrapper_CmdDrawIndexed(commandBuffer, n, instanceCount, 0, vertexOffset,
+                                   firstInstance);
+            indexCount -= n;
+         }
+         return;
+      }
+   }
    wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->divisor_pipeline &&

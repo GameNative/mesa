@@ -362,6 +362,7 @@ struct wrapper_command_buffer {
    bool dynamic_rendering_active;
    bool secondary;
    uint32_t trace_draws;
+   uint8_t null_index_size;              /* index size while a null index buffer is bound */
    struct wrapper_stride_pipeline *stride_pipeline;
    VkPipeline stride_bound;
    uint32_t vertex_strides[32];
