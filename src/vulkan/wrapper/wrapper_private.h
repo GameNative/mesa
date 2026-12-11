@@ -352,6 +352,7 @@ struct wrapper_command_buffer {
    struct list_head dynamic_render_objects;
    bool dynamic_rendering_active;
    bool secondary;
+   uint32_t trace_draws;
    struct wrapper_stride_pipeline *stride_pipeline;
    VkPipeline stride_bound;
    uint32_t vertex_strides[32];
@@ -494,6 +495,22 @@ void *wrapper_core13_lower_device_create(struct wrapper_device *device,
                                          VkDeviceCreateInfo *info,
                                          const char **exts, uint32_t *ext_count);
 void wrapper_core13_free_device_create(void *storage);
+
+extern bool wrapper_trace_rendering;
+void wrapper_trace_init(void);
+void wrapper_trace(const char *fmt, ...) PRINTFLIKE(1, 2);
+void wrapper_trace_pipeline(struct wrapper_device *device, VkPipeline pipeline,
+                            const VkGraphicsPipelineCreateInfo *info);
+void wrapper_trace_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage,
+                           VkPipelineStageFlags dst_stage, uint32_t memory_count,
+                           uint32_t buffer_count, uint32_t image_count,
+                           const VkImageMemoryBarrier *images);
+void wrapper_trace_barrier2(VkCommandBuffer cb, const VkDependencyInfo *dep);
+void wrapper_trace_rendering_info(struct wrapper_device *device, VkCommandBuffer cb,
+                                  const VkRenderingInfo *info);
+/* WRAPPER_TRACE=rendering: a capped command trace for render target bugs. */
+#define WRAPPER_TRACE(...) \
+   do { if (unlikely(wrapper_trace_rendering)) wrapper_trace(__VA_ARGS__); } while (0)
 
 void wrapper_fold_init(struct wrapper_device *device);
 void wrapper_fold_note_pool(struct wrapper_device *device, const VkDescriptorPoolCreateInfo *info);

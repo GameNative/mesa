@@ -1599,6 +1599,7 @@ if (pdf2 && pdf2->features.f) { \
       WRAPPER_LOG(info, "Emulating extended dynamic state%s with pipeline variants",
                   device->emulate_eds ? (device->emulate_eds2 ? " 1 and 2" : " 1") : " 2");
 
+   wrapper_trace_init();
    device->fold_sets = physical_device->fold_sets;
    if (device->fold_sets)
       wrapper_fold_init(device);
@@ -2480,7 +2481,8 @@ wrapper_CreateImageView(VkDevice _device,
     * allocation and a locked hash insert per view, so do not pay it on a
     * driver that needs neither. */
    else if (device->physical->emulate_vulkan13 ||
-            device->physical->emulate_imageless_framebuffer) {
+            device->physical->emulate_imageless_framebuffer ||
+            wrapper_trace_rendering) {
       struct wrapper_image_view *view = calloc(1, sizeof(*view));
       if (view) {
          struct wrapper_image *image =
@@ -2713,6 +2715,12 @@ wrapper_CmdBeginRenderPass(VkCommandBuffer commandBuffer,
                            VkSubpassContents contents)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("render-pass cb=%p rp=%p fb=%p area=%d,%d %ux%u contents=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pRenderPassBegin->renderPass,
+                 (void *)(uintptr_t)pRenderPassBegin->framebuffer,
+                 pRenderPassBegin->renderArea.offset.x, pRenderPassBegin->renderArea.offset.y,
+                 pRenderPassBegin->renderArea.extent.width,
+                 pRenderPassBegin->renderArea.extent.height, contents);
    VkRenderPassBeginInfo begin = *pRenderPassBegin;
    VkFramebuffer real;
 
@@ -2734,6 +2742,12 @@ wrapper_CmdBeginRenderPass2(VkCommandBuffer commandBuffer,
                             const VkSubpassBeginInfo *pSubpassBeginInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("render-pass cb=%p rp=%p fb=%p area=%d,%d %ux%u contents=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pRenderPassBegin->renderPass,
+                 (void *)(uintptr_t)pRenderPassBegin->framebuffer,
+                 pRenderPassBegin->renderArea.offset.x, pRenderPassBegin->renderArea.offset.y,
+                 pRenderPassBegin->renderArea.extent.width,
+                 pRenderPassBegin->renderArea.extent.height, pSubpassBeginInfo->contents);
    struct wrapper_device *device = wcb->device;
    VkRenderPassBeginInfo begin = *pRenderPassBegin;
    VkFramebuffer real;
@@ -3755,6 +3769,7 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    wrapper_push_ubo_reset(wcb);
    if (wcb->device->emulate_push_descriptor)
       wrapper_push_pool_reset_all(wcb);
+   wcb->trace_draws = 0;
 
    VkCommandBufferBeginInfo legacy_begin;
    VkCommandBufferInheritanceInfo legacy_inheritance;
@@ -3763,6 +3778,16 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
          ? vk_find_struct_const(pBeginInfo->pInheritanceInfo->pNext,
                                 COMMAND_BUFFER_INHERITANCE_RENDERING_INFO)
          : NULL;
+   WRAPPER_TRACE("begin cb=%p secondary=%d flags=%x entry_barrier=%d",
+                 (void *)commandBuffer, wcb->secondary, pBeginInfo->flags,
+                 wcb->device->cmdbuf_entry_barrier && !wcb->secondary);
+   if (rendering)
+      WRAPPER_TRACE("  inherit cb=%p flags=%x colors=%u fmt0=%u depth=%u stencil=%u samples=%u",
+                    (void *)commandBuffer, rendering->flags,
+                    rendering->colorAttachmentCount,
+                    rendering->colorAttachmentCount ? rendering->pColorAttachmentFormats[0] : 0,
+                    rendering->depthAttachmentFormat, rendering->stencilAttachmentFormat,
+                    rendering->rasterizationSamples);
    if (rendering && wrapper_lowers_core13(wcb->device) &&
        !wcb->device->dispatch_table.CmdBeginRendering &&
        pBeginInfo->pInheritanceInfo->renderPass == VK_NULL_HANDLE &&
@@ -3812,6 +3837,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("end cb=%p draws=%u", (void *)commandBuffer, wcb->trace_draws);
    VkResult result = wcb->device->dispatch_table.EndCommandBuffer(
       wcb->dispatch_handle);
    return result;
@@ -3960,6 +3986,8 @@ wrapper_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                             const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (unlikely(wrapper_trace_rendering))
+      wrapper_trace_barrier2(commandBuffer, pDependencyInfo);
    uint32_t count = pDependencyInfo->imageMemoryBarrierCount;
    VkImageMemoryBarrier2 stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageMemoryBarrier2 *capped = NULL;
@@ -4224,6 +4252,9 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VkRenderingInfo lowered_info;
    VkRenderingAttachmentInfo lowered_colors[WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS];
    VkRenderingAttachmentInfo lowered_depth, lowered_stencil;
+   if (unlikely(wrapper_trace_rendering))
+      wrapper_trace_rendering_info(device, commandBuffer, pRenderingInfo);
+   wcb->trace_draws = 0;
    if ((device->lower_load_op_none || device->lower_store_op_none) &&
        pRenderingInfo->colorAttachmentCount > WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
       static bool logged;
@@ -4475,12 +4506,18 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
          ? VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS
          : VK_SUBPASS_CONTENTS_INLINE);
    wcb->dynamic_rendering_active = true;
+   WRAPPER_TRACE("  lowered cb=%p rp=%p fb=%p %ux%ux%u attachments=%u resumed=%d suspended=%d",
+                 (void *)commandBuffer, (void *)(uintptr_t)render_pass,
+                 (void *)(uintptr_t)framebuffer, fb_info.width, fb_info.height,
+                 fb_info.layers, attachment_count, resuming, suspending);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("end-rendering cb=%p draws=%u", (void *)commandBuffer, wcb->trace_draws);
+   wcb->trace_draws = 0;
    if (wcb->device->dispatch_table.CmdEndRendering)
       wcb->device->dispatch_table.CmdEndRendering(wcb->dispatch_handle);
    else if (wcb->dynamic_rendering_active)
@@ -5142,6 +5179,7 @@ wrapper_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
                 uint32_t firstInstance)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->divisor_pipeline &&
        wrapper_divisor_draw(wcb, false, vertexCount, instanceCount, firstVertex, 0,
@@ -5159,6 +5197,7 @@ wrapper_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
                        int32_t vertexOffset, uint32_t firstInstance)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->divisor_pipeline &&
        wrapper_divisor_draw(wcb, true, indexCount, instanceCount, firstIndex, vertexOffset,
@@ -5176,6 +5215,7 @@ wrapper_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                         VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    bool divisor = wcb->divisor_pipeline && wrapper_divisor_begin_indirect(wcb);
    if (wcb->stride_pipeline && !divisor)
@@ -5191,6 +5231,7 @@ wrapper_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                                VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    bool divisor = wcb->divisor_pipeline && wrapper_divisor_begin_indirect(wcb);
    if (wcb->stride_pipeline && !divisor)
@@ -5208,6 +5249,7 @@ wrapper_CmdDrawIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buffer,
                              uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    bool divisor = wcb->divisor_pipeline && wrapper_divisor_begin_indirect(wcb);
    if (wcb->stride_pipeline && !divisor)
@@ -5225,6 +5267,7 @@ wrapper_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer, VkBuffer buff
                                     uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    bool divisor = wcb->divisor_pipeline && wrapper_divisor_begin_indirect(wcb);
    if (wcb->stride_pipeline && !divisor)
@@ -5241,6 +5284,7 @@ wrapper_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
                         uint32_t firstInstance, uint32_t stride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->divisor_pipeline && drawCount) {
       const uint8_t *info = (const uint8_t *)pVertexInfo;
@@ -5266,6 +5310,7 @@ wrapper_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount
                                uint32_t stride, const int32_t *pVertexOffset)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->divisor_pipeline && drawCount) {
       const uint8_t *info = (const uint8_t *)pIndexInfo;
@@ -5292,6 +5337,7 @@ wrapper_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer, uint32_t inst
                                     uint32_t counterOffset, uint32_t vertexStride)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_draws++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_GRAPHICS);
    if (wcb->stride_pipeline)
       wrapper_stride_flush(wcb);
@@ -5464,6 +5510,12 @@ wrapper_QueueSubmit(VkQueue _queue, uint32_t submitCount,
                     const VkSubmitInfo* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   if (unlikely(wrapper_trace_rendering)) {
+      for (uint32_t i = 0; i < submitCount; i++)
+         for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; j++)
+            wrapper_trace("submit queue=%p batch=%u cb=%p", (void *)_queue, i,
+                          (void *)pSubmits[i].pCommandBuffers[j]);
+   }
    WRAPPER_CALL("vkQueueSubmit");
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
@@ -5512,6 +5564,12 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
                      const VkSubmitInfo2* pSubmits, VkFence fence)
 {
    VK_FROM_HANDLE(wrapper_queue, queue, _queue);
+   if (unlikely(wrapper_trace_rendering)) {
+      for (uint32_t i = 0; i < submitCount; i++)
+         for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; j++)
+            wrapper_trace("submit queue=%p batch=%u cb=%p", (void *)_queue, i,
+                          (void *)pSubmits[i].pCommandBufferInfos[j].commandBuffer);
+   }
    WRAPPER_CALL("vkQueueSubmit2");
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
@@ -5793,11 +5851,37 @@ wrapper_DestroyFence(VkDevice _device,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+                            const VkClearAttachment *pAttachments, uint32_t rectCount,
+                            const VkClearRect *pRects)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   for (uint32_t i = 0; i < attachmentCount; i++)
+      WRAPPER_TRACE("clear-attachment cb=%p aspect=%x color=%u value=%08x,%08x,%08x,%08x "
+                    "rects=%u first=%d,%d %ux%u", (void *)commandBuffer,
+                    pAttachments[i].aspectMask, pAttachments[i].colorAttachment,
+                    pAttachments[i].clearValue.color.uint32[0],
+                    pAttachments[i].clearValue.color.uint32[1],
+                    pAttachments[i].clearValue.color.uint32[2],
+                    pAttachments[i].clearValue.color.uint32[3], rectCount,
+                    rectCount ? pRects[0].rect.offset.x : 0,
+                    rectCount ? pRects[0].rect.offset.y : 0,
+                    rectCount ? pRects[0].rect.extent.width : 0,
+                    rectCount ? pRects[0].rect.extent.height : 0);
+   wcb->device->dispatch_table.CmdClearAttachments(wcb->dispatch_handle, attachmentCount,
+                                                   pAttachments, rectCount, pRects);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdExecuteCommands(VkCommandBuffer commandBuffer,
                            uint32_t commandBufferCount,
                            const VkCommandBuffer* pCommandBuffers)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("execute cb=%p count=%u first=%p rendering=%d",
+                 (void *)commandBuffer, commandBufferCount,
+                 commandBufferCount ? (void *)pCommandBuffers[0] : NULL,
+                 wcb->dynamic_rendering_active);
    VkCommandBuffer command_buffers[commandBufferCount];
 
    for (int i = 0; i < commandBufferCount; i++) {
@@ -6091,6 +6175,8 @@ wrapper_CmdBindPipeline(VkCommandBuffer commandBuffer,
                         VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+      WRAPPER_TRACE("bind cb=%p pipeline=%p", (void *)commandBuffer, (void *)(uintptr_t)pipeline);
    if (wcb->device->bcn_bda)
       wrapper_cmd_track_pipeline(wcb, pipelineBindPoint, pipeline);
    if (wcb->device->emulate_push_constants)
@@ -6573,6 +6659,8 @@ wrapper_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
 							 const VkBufferImageCopy *pRegions)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-buffer-to-image cb=%p dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)dstImage, dstLayout, regionCount);
    struct wrapper_device *device = wcb->device;
    struct wrapper_image *wi = get_wrapper_image_from_handle(device, dstImage);
    struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, srcBuffer);
@@ -6602,6 +6690,9 @@ wrapper_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
                              const VkCopyBufferToImageInfo2 *pInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-buffer-to-image cb=%p dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pInfo->dstImage, pInfo->dstImageLayout,
+                 pInfo->regionCount);
    struct wrapper_device *device = wcb->device;
    struct wrapper_image *wi = get_wrapper_image_from_handle(device, pInfo->dstImage);
    struct wrapper_buffer *wb = get_wrapper_buffer_from_handle(device, pInfo->srcBuffer);
@@ -6648,6 +6739,9 @@ wrapper_CmdBlitImage(
     VkFilter filter)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("blit cb=%p src=%p layout=%u dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)srcImage, srcImageLayout,
+                 (void *)(uintptr_t)dstImage, dstImageLayout, regionCount);
    struct wrapper_device *device = wcb->device;
    struct wrapper_image *dst_img = get_wrapper_image_from_handle(device, dstImage);
    const VkImageBlit *regions = (const VkImageBlit *)pRegions;
@@ -6691,6 +6785,10 @@ wrapper_CmdBlitImage2(
     const VkBlitImageInfo2 *pBlitImageInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("blit cb=%p src=%p layout=%u dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pBlitImageInfo->srcImage,
+                 pBlitImageInfo->srcImageLayout, (void *)(uintptr_t)pBlitImageInfo->dstImage,
+                 pBlitImageInfo->dstImageLayout, pBlitImageInfo->regionCount);
    struct wrapper_device *device = wcb->device;
    struct wrapper_image *dst_img = get_wrapper_image_from_handle(device, pBlitImageInfo->dstImage);
 
@@ -6741,6 +6839,10 @@ wrapper_CmdPipelineBarrier(VkCommandBuffer commandBuffer,
                            const VkImageMemoryBarrier *pImageMemoryBarriers)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   if (unlikely(wrapper_trace_rendering))
+      wrapper_trace_barrier(commandBuffer, srcStageMask, dstStageMask, memoryBarrierCount,
+                            bufferMemoryBarrierCount, imageMemoryBarrierCount,
+                            pImageMemoryBarriers);
    struct wrapper_device *device = wcb->device;
    VkImageMemoryBarrier stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageMemoryBarrier *capped = NULL;
@@ -6867,6 +6969,9 @@ wrapper_CmdCopyImage(VkCommandBuffer commandBuffer,
                      uint32_t regionCount, const VkImageCopy *pRegions)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-image cb=%p src=%p layout=%u dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)srcImage, srcImageLayout,
+                 (void *)(uintptr_t)dstImage, dstImageLayout, regionCount);
    struct wrapper_device *device = wcb->device;
    uint32_t src_drop = wrapper_image_mip_drop(device, srcImage);
    uint32_t dst_drop = wrapper_image_mip_drop(device, dstImage);
@@ -6917,6 +7022,10 @@ wrapper_CmdCopyImage2(VkCommandBuffer commandBuffer,
                       const VkCopyImageInfo2 *pCopyImageInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-image cb=%p src=%p layout=%u dst=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pCopyImageInfo->srcImage,
+                 pCopyImageInfo->srcImageLayout, (void *)(uintptr_t)pCopyImageInfo->dstImage,
+                 pCopyImageInfo->dstImageLayout, pCopyImageInfo->regionCount);
    struct wrapper_device *device = wcb->device;
    uint32_t src_drop = wrapper_image_mip_drop(device, pCopyImageInfo->srcImage);
    uint32_t dst_drop = wrapper_image_mip_drop(device, pCopyImageInfo->dstImage);
@@ -6988,6 +7097,9 @@ wrapper_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image,
                            const VkImageSubresourceRange *pRanges)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("clear-color-image cb=%p image=%p layout=%u color=%08x,%08x,%08x,%08x",
+                 (void *)commandBuffer, (void *)(uintptr_t)image, imageLayout, pColor->uint32[0],
+                 pColor->uint32[1], pColor->uint32[2], pColor->uint32[3]);
    struct wrapper_device *device = wcb->device;
    uint32_t mip_drop = wrapper_image_mip_drop(device, image);
    VkImageSubresourceRange stack[WRAPPER_CAP_STACK_ENTRIES];
@@ -7039,6 +7151,8 @@ wrapper_CmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcImage,
                              const VkBufferImageCopy *pRegions)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-image-to-buffer cb=%p src=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)srcImage, srcImageLayout, regionCount);
    struct wrapper_device *device = wcb->device;
    uint32_t mip_drop = wrapper_image_mip_drop(device, srcImage);
    VkBufferImageCopy stack[WRAPPER_CAP_STACK_ENTRIES];
@@ -7071,6 +7185,9 @@ wrapper_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
                               const VkCopyImageToBufferInfo2 *pInfo)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_TRACE("copy-image-to-buffer cb=%p src=%p layout=%u regions=%u",
+                 (void *)commandBuffer, (void *)(uintptr_t)pInfo->srcImage, pInfo->srcImageLayout,
+                 pInfo->regionCount);
    struct wrapper_device *device = wcb->device;
    uint32_t mip_drop = wrapper_image_mip_drop(device, pInfo->srcImage);
    VkCopyImageToBufferInfo2 capped_info;
@@ -7528,6 +7645,9 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
    WRAPPER_CALL("vkCreateGraphicsPipelines");
    VkResult r = wrapper_create_graphics_pipelines(_device, pipelineCache, createInfoCount,
                                                   pCreateInfos, pAllocator, pPipelines);
+   if (unlikely(wrapper_trace_rendering) && r == VK_SUCCESS)
+      for (uint32_t i = 0; i < createInfoCount; i++)
+         wrapper_trace_pipeline(device, pPipelines[i], &pCreateInfos[i]);
    wrapper_note_push_ubo_pipelines(device, createInfoCount, pCreateInfos, sizeof(*pCreateInfos),
                                    offsetof(VkGraphicsPipelineCreateInfo, layout), pPipelines);
    return r;
