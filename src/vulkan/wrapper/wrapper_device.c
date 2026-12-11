@@ -4382,6 +4382,26 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       .subpassCount = 1,
       .pViewMasks = &pRenderingInfo->viewMask,
    };
+   /* Nothing may sit between a suspended part and its resume, so the
+    * resumed pass orders its loads after the stores of the part before. */
+   const VkPipelineStageFlags attachment_stages =
+      VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+   const VkAccessFlags attachment_writes =
+      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   const VkSubpassDependency resume_dependency = {
+      .srcSubpass = VK_SUBPASS_EXTERNAL,
+      .dstSubpass = 0,
+      .srcStageMask = attachment_stages,
+      .dstStageMask = attachment_stages,
+      .srcAccessMask = attachment_writes,
+      .dstAccessMask = attachment_writes |
+                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+      .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+   };
    VkRenderPassCreateInfo rp_info = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
       .pNext = pRenderingInfo->viewMask ? &multiview : NULL,
@@ -4389,6 +4409,8 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       .pAttachments = attachments,
       .subpassCount = 1,
       .pSubpasses = &subpass,
+      .dependencyCount = resuming ? 1 : 0,
+      .pDependencies = resuming ? &resume_dependency : NULL,
    };
    VkRenderPass render_pass = VK_NULL_HANDLE;
    VkResult result = device->dispatch_table.CreateRenderPass(
