@@ -10,6 +10,7 @@
 #include "spirv_patcher.hpp"
 #include "wrapper_spirv_lower.h"
 #include "util/ralloc.h"
+#include "util/mesa-sha1.h"
 #include "vk_enum_to_str.h"
 #include "wrapper_entrypoints.h"
 #include "wrapper_trampolines.h"
@@ -5216,6 +5217,33 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (patched)
       create_info.pCode = patched;
 
+   /* This DXVK module decorates ID 471, which has no definition. */
+   uint32_t *repaired = NULL;
+   if (create_info.codeSize == 109304) {
+      static const unsigned char module_sha1[20] = {
+         0xc2, 0xde, 0x14, 0x78, 0x32, 0xfd, 0x30, 0x46, 0x7c, 0xae,
+         0xfb, 0xda, 0x17, 0x26, 0x8c, 0xc4, 0xd6, 0xd5, 0xc4, 0xb2
+      };
+      unsigned char digest[20];
+      _mesa_sha1_compute(create_info.pCode, create_info.codeSize, digest);
+      if (memcmp(digest, module_sha1, sizeof(digest)) == 0) {
+         const size_t decoration_word = 873;
+         const size_t skip_words = 3;
+         create_info.codeSize -= skip_words * sizeof(uint32_t);
+         repaired = malloc(create_info.codeSize);
+         if (!repaired) {
+            free(patched);
+            free(lowered);
+            free(int64_code);
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+         memcpy(repaired, create_info.pCode, decoration_word * sizeof(uint32_t));
+         memcpy(repaired + decoration_word, create_info.pCode + decoration_word + skip_words,
+                create_info.codeSize - decoration_word * sizeof(uint32_t));
+         create_info.pCode = repaired;
+      }
+   }
+
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
    
@@ -5231,6 +5259,7 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (result == VK_SUCCESS && wrapper_tracks_shader_code(device))
       wrapper_stride_note_module(device, *pShaderModule, create_info.pCode,
                                  create_info.codeSize);
+   free(repaired);
    free(patched);
    free(lowered);
    free(int64_code);
