@@ -46,6 +46,14 @@ enum {
    OP_PTR_NOT_EQUAL = 402,
    OP_PTR_DIFF = 403,
    OP_TERMINATE_INVOCATION = 4416,
+   OP_EXECUTION_MODE_ID = 331,
+};
+
+enum {
+   EXEC_MODE_LOCAL_SIZE = 17,
+   EXEC_MODE_LOCAL_SIZE_HINT = 18,
+   EXEC_MODE_LOCAL_SIZE_ID = 38,
+   EXEC_MODE_LOCAL_SIZE_HINT_ID = 39,
 };
 
 enum {
@@ -481,6 +489,28 @@ wrapper_spirv_lower_to_1_3(const uint32_t *in, size_t words, uint32_t flags,
             uint32_t v[4] = { (4u << 16) | OP_VARIABLE, w[1], w[2], w[3] };
             buf_put(&b, v, 4);
             continue;
+         }
+         break;
+      case OP_EXECUTION_MODE_ID:
+         /* LocalSizeId needs maintenance4, which a 1.1 driver may lack. With
+          * plain constants it says the same as LocalSize. */
+         if (n == 6 && (w[2] == EXEC_MODE_LOCAL_SIZE_ID || w[2] == EXEC_MODE_LOCAL_SIZE_HINT_ID)) {
+            uint32_t size[3];
+            bool constant = true;
+            for (uint32_t k = 0; k < 3; k++) {
+               uint32_t id = w[3 + k];
+               constant &= id < info.bound && info.def[id] &&
+                           (in[info.def[id]] & 0xffff) == OP_CONSTANT;
+               size[k] = constant ? in[info.def[id] + 3] : 0;
+            }
+            if (constant) {
+               uint32_t m[6] = { (6u << 16) | OP_EXECUTION_MODE, w[1],
+                                 w[2] == EXEC_MODE_LOCAL_SIZE_ID ? EXEC_MODE_LOCAL_SIZE
+                                                                 : EXEC_MODE_LOCAL_SIZE_HINT,
+                                 size[0], size[1], size[2] };
+               buf_put(&b, m, 6);
+               continue;
+            }
          }
          break;
       case OP_TERMINATE_INVOCATION: {
