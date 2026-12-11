@@ -580,4 +580,14 @@ bool wrapper_divisor_draw(struct wrapper_command_buffer *wcb, bool indexed, uint
 bool wrapper_divisor_begin_indirect(struct wrapper_command_buffer *wcb);
 void wrapper_divisor_end_indirect(struct wrapper_command_buffer *wcb);
 
+/* Per-thread name of the wrapper call in progress, for the WRAPPER_DIAG
+ * crash log. WRAPPER_CALL restores the outer name when the scope ends. */
+void wrapper_crash_handler_install(const void *driver_function);
+const char *wrapper_call_enter(const char *name);
+void wrapper_call_leave(const char **prev);
+void wrapper_call_phase(const char *name);
+#define WRAPPER_CALL(name) \
+   const char *wrapper_outer_call __attribute__((cleanup(wrapper_call_leave))) = \
+      wrapper_call_enter(name)
+
 #endif

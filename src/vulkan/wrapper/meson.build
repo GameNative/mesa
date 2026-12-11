@@ -118,6 +118,7 @@ wrapper_files = files(
   'wrapper_push_ubo.c',
   'wrapper_dynamic_stride.c',
   'wrapper_divisor.c',
+  'wrapper_crash.c',
   'wrapper_device_memory.c',
   'wrapper_instance.c',
   'graphicsenv_hook.cpp',

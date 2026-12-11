@@ -1340,6 +1340,7 @@ wrapper_CreateDevice(VkPhysicalDevice physicalDevice,
                      VkDevice* pDevice)
 {
    VK_FROM_HANDLE(wrapper_physical_device, physical_device, physicalDevice);
+   WRAPPER_CALL("vkCreateDevice");
    const char *wrapper_enable_extensions[VK_DEVICE_EXTENSION_COUNT];
    uint32_t wrapper_enable_extension_count = 0;
    VkDeviceCreateInfo wrapper_create_info = *pCreateInfo;
@@ -1663,6 +1664,7 @@ if (pdf2 && pdf2->features.f) { \
       physical_device->instance->dispatch_handle, "vkGetDeviceProcAddr");
    vk_device_dispatch_table_load(&device->dispatch_table, gdpa,
                                  device->dispatch_handle);
+   wrapper_crash_handler_install((const void *)device->dispatch_table.CreateGraphicsPipelines);
    if (physical_device->emulate_vulkan13)
       wrapper_lower_missing_commands(device);
 
@@ -3123,6 +3125,7 @@ wrapper_CreatePipelineLayout(VkDevice _device,
                             VkPipelineLayout *pPipelineLayout)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreatePipelineLayout");
    VkResult r;
    if ((!device->emulate_push_constants ||
         !wrapper_push_ubo_create_pipeline_layout(device, pCreateInfo, pAllocator,
@@ -4469,9 +4472,11 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
    for (uint32_t i = 0; i < createInfoCount; i++)
       fold |= wrapper_layout_remapped(device, pCreateInfos[i].layout);
 
-   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount)
+   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
+      wrapper_call_phase("vkCreateComputePipelines (in the driver)");
       return device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
+   }
 
    VkComputePipelineCreateInfo *infos = malloc(createInfoCount * sizeof(*infos));
    VkShaderModule *modules = malloc(createInfoCount * sizeof(*modules));
@@ -4498,6 +4503,7 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
                                             fold_modules, &fold_module_count);
    }
 
+   wrapper_call_phase("vkCreateComputePipelines (in the driver)");
    if (result == VK_SUCCESS)
       result = device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          pipelineCache, createInfoCount, infos, pAllocator, pPipelines);
@@ -4505,6 +4511,7 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
 
+   wrapper_call_phase("vkCreateComputePipelines (after the driver)");
    wrapper_destroy_lowered_modules(device, modules, module_count);
    if (fold_modules)
       wrapper_fold_destroy_modules(device, fold_modules, fold_module_count);
@@ -4778,6 +4785,7 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
    for (uint32_t i = 0; i < createInfoCount && !stride_emulated; i++)
       stride_emulated = wrapper_stride_wants(device, &driver_infos[i]);
 
+   wrapper_call_phase("vkCreateGraphicsPipelines (in the driver)");
    if (result != VK_SUCCESS) {
       for (uint32_t i = 0; i < createInfoCount; i++)
          pPipelines[i] = VK_NULL_HANDLE;
@@ -4800,6 +4808,7 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
          pAllocator, pPipelines);
    }
 
+   wrapper_call_phase("vkCreateGraphicsPipelines (after the driver)");
    if (div_lowerings) {
       for (uint32_t i = 0; i < createInfoCount; i++) {
          if (div_infos == driver_infos)
@@ -5696,6 +5705,7 @@ wrapper_CreateShaderModule(VkDevice _device,
 						   VkShaderModule *pShaderModule)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateShaderModule");
 
    bcn_scan_shader(pCreateInfo->pCode, pCreateInfo->codeSize);
 
@@ -5722,6 +5732,7 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
 
+   wrapper_call_phase("vkCreateShaderModule (in the driver)");
    VkResult result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
    if (result == VK_SUCCESS && wrapper_tracks_shader_code(device))
@@ -6886,6 +6897,7 @@ VKAPI_ATTR void VKAPI_CALL
 wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkDestroyDevice");
 
    wrapper_query_reset_finish(device);
 
@@ -7207,6 +7219,7 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateComputePipelines");
    VkResult r = wrapper_create_compute_pipelines(_device, pipelineCache, createInfoCount,
                                                  pCreateInfos, pAllocator, pPipelines);
    wrapper_note_push_ubo_pipelines(device, createInfoCount, pCreateInfos, sizeof(*pCreateInfos),
@@ -7222,6 +7235,7 @@ wrapper_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                 VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkCreateGraphicsPipelines");
    VkResult r = wrapper_create_graphics_pipelines(_device, pipelineCache, createInfoCount,
                                                   pCreateInfos, pAllocator, pPipelines);
    wrapper_note_push_ubo_pipelines(device, createInfoCount, pCreateInfos, sizeof(*pCreateInfos),
