@@ -145,10 +145,6 @@ struct wrapper_device {
     * lacks the extension or WRAPPER_EMULATE_PUSH_DESCRIPTOR forces it. */
    bool emulate_push_descriptor;
    bool cmdbuf_entry_barrier;
-   bool render_pass_barrier;
-   bool copy_barrier;
-   bool same_layout_barriers_as_memory;
-   bool freeze_spec_constants;
    bool lower_constant_subgroup_add;
    uint32_t max_push_descriptors;
    simple_mtx_t push_mutex;
@@ -464,8 +460,6 @@ unsigned
 wrapper_mask_feature_chain(const struct wrapper_physical_device *physical_device,
                            VkPhysicalDeviceFeatures *enabled_features,
                            void *chain);
-bool
-wrapper_clear_feature(struct vk_features *features, const char *name);
 
 uint32_t
 wrapper_select_device_memory_type(struct wrapper_device *device,
