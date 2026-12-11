@@ -8079,6 +8079,36 @@ wrapper_lower_missing_commands(struct wrapper_device *device)
 #undef LOWER
 }
 
+/* The stage's pNext chain without a required subgroup size, which a driver
+ * without EXT_subgroup_size_control does not know. vkd3d-proton passes one
+ * for its own wave32 pipelines whenever the reported range spans 32. The
+ * structs in front of it are copied into nodes, freed by the caller. */
+static const void *
+wrapper_chain_without_required_size(const void *pNext, void **nodes, uint32_t *node_count)
+{
+   const VkBaseInStructure *head = pNext;
+   VkBaseOutStructure *first = NULL, *prev = NULL;
+   for (const VkBaseInStructure *in = head; in; in = in->pNext) {
+      if (in->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO) {
+         if (prev)
+            prev->pNext = (VkBaseOutStructure *)in->pNext;
+         return first ? (const void *)first : (const void *)in->pNext;
+      }
+      size_t size = vk_structure_type_size(in);
+      VkBaseOutStructure *copy = size && *node_count < 8 ? malloc(size) : NULL;
+      if (!copy)
+         return head;
+      memcpy(copy, in, size);
+      nodes[(*node_count)++] = copy;
+      if (prev)
+         prev->pNext = copy;
+      else
+         first = copy;
+      prev = copy;
+   }
+   return head;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                                uint32_t createInfoCount,
@@ -8088,8 +8118,30 @@ wrapper_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
    WRAPPER_CALL("vkCreateComputePipelines");
+   VkComputePipelineCreateInfo *stripped = NULL;
+   void *nodes[8];
+   uint32_t node_count = 0;
+   if (!device->physical->base_supported_extensions.EXT_subgroup_size_control) {
+      for (uint32_t i = 0; i < createInfoCount; i++) {
+         if (!vk_find_struct_const(pCreateInfos[i].stage.pNext,
+                                   PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO))
+            continue;
+         if (!stripped) {
+            stripped = malloc(createInfoCount * sizeof(*stripped));
+            if (!stripped)
+               break;
+            memcpy(stripped, pCreateInfos, createInfoCount * sizeof(*stripped));
+         }
+         stripped[i].stage.pNext = wrapper_chain_without_required_size(
+            pCreateInfos[i].stage.pNext, nodes, &node_count);
+      }
+   }
    VkResult r = wrapper_create_compute_pipelines(_device, pipelineCache, createInfoCount,
-                                                 pCreateInfos, pAllocator, pPipelines);
+                                                 stripped ? stripped : pCreateInfos,
+                                                 pAllocator, pPipelines);
+   for (uint32_t i = 0; i < node_count; i++)
+      free(nodes[i]);
+   free(stripped);
    wrapper_note_push_ubo_pipelines(device, createInfoCount, pCreateInfos, sizeof(*pCreateInfos),
                                    offsetof(VkComputePipelineCreateInfo, layout), pPipelines);
    return r;

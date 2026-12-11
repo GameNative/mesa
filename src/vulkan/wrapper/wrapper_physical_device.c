@@ -488,15 +488,15 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       if (pdevice->keep_subgroup_mask)
          WRAPPER_LOG(info, "Hiding subgroup operations");
 
-      /* With one fixed subgroup size, required sizes and full subgroups hold
-       * trivially. DXVK 3 requires both features but never sets the stage
-       * flags or required-size structs that depend on them. */
+      /* DXVK 3 requires both features but never sets the stage flags or
+       * required-size structs that depend on them. No required size is
+       * offered (requiredSubgroupSizeStages = 0). */
       if (pdevice->emulate_vulkan13 && strstr(engine_name, "DXVK") &&
           !pdevice->base_supported_extensions.EXT_subgroup_size_control &&
-          pdevice->vk.properties.subgroupSize &&
-          pdevice->vk.properties.minSubgroupSize == pdevice->vk.properties.maxSubgroupSize) {
-         WRAPPER_LOG(info, "Reporting subgroupSizeControl and computeFullSubgroups "
-                     "(fixed subgroup size %u)", pdevice->vk.properties.subgroupSize);
+          pdevice->vk.properties.subgroupSize) {
+         WRAPPER_LOG(info, "Reporting subgroupSizeControl and computeFullSubgroups for DXVK "
+                     "(subgroup size %u to %u)", pdevice->vk.properties.minSubgroupSize,
+                     pdevice->vk.properties.maxSubgroupSize);
          supported_features->subgroupSizeControl = true;
          supported_features->computeFullSubgroups = true;
          pdevice->vk.properties.requiredSubgroupSizeStages = 0;
