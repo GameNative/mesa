@@ -5192,6 +5192,8 @@ wrapper_CreateShaderModule(VkDevice _device,
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
 
+   const void *call = (const void *)pShaderModule;
+   fprintf(stderr, "[shader-diag] %p wrapper entry\n", call);
    bcn_scan_shader(pCreateInfo->pCode, pCreateInfo->codeSize);
 
    uint32_t *int64_code = NULL;
@@ -5216,14 +5218,17 @@ wrapper_CreateShaderModule(VkDevice _device,
    if (WRAPPER_LOG_LEVEL(shader))
       dump_shader_code(create_info.pCode, create_info.codeSize);
    
+   fprintf(stderr, "[shader-diag] %p dispatch (%zu bytes)\n", call, create_info.codeSize);
    VkResult result = device->dispatch_table.CreateShaderModule(
       device->dispatch_handle, &create_info, pAllocator, pShaderModule);
+   fprintf(stderr, "[shader-diag] %p dispatch returned %d\n", call, (int)result);
    if (result == VK_SUCCESS && wrapper_tracks_shader_code(device))
       wrapper_stride_note_module(device, *pShaderModule, create_info.pCode,
                                  create_info.codeSize);
    free(patched);
    free(lowered);
    free(int64_code);
+   fprintf(stderr, "[shader-diag] %p wrapper return\n", call);
    return result;
 }
 
