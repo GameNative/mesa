@@ -4277,6 +4277,13 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VkClearValue clears[WRAPPER_DYNAMIC_MAX_ATTACHMENTS] = {0};
    uint32_t attachment_count = 0;
    bool has_resolve = false;
+   /* Each suspended or resumed part becomes a render pass of its own: a
+    * resumed part must not load or clear again and a suspended part must
+    * store, which vkd3d-proton's tiler path relies on. */
+   const bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   const bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+#define LOWERED_LOAD(op) (resuming ? VK_ATTACHMENT_LOAD_OP_LOAD : (op))
+#define LOWERED_STORE(op) (suspending ? VK_ATTACHMENT_STORE_OP_STORE : (op))
 
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
       const VkRenderingAttachmentInfo *src =
@@ -4304,8 +4311,8 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       attachments[attachment_count++] = (VkAttachmentDescription) {
          .format = view.format,
          .samples = view.samples,
-         .loadOp = src->loadOp,
-         .storeOp = src->storeOp,
+         .loadOp = LOWERED_LOAD(src->loadOp),
+         .storeOp = LOWERED_STORE(src->storeOp),
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = src->imageLayout,
@@ -4372,11 +4379,13 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
       attachments[attachment_count++] = (VkAttachmentDescription) {
          .format = view.format,
          .samples = view.samples,
-         .loadOp = depth_src ? depth_src->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-         .storeOp = depth_src ? depth_src->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE,
-         .stencilLoadOp = stencil_src ? stencil_src->loadOp
+         .loadOp = depth_src ? LOWERED_LOAD(depth_src->loadOp)
+                             : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = depth_src ? LOWERED_STORE(depth_src->storeOp)
+                              : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .stencilLoadOp = stencil_src ? LOWERED_LOAD(stencil_src->loadOp)
                                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-         .stencilStoreOp = stencil_src ? stencil_src->storeOp
+         .stencilStoreOp = stencil_src ? LOWERED_STORE(stencil_src->storeOp)
                                        : VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = ds_src->imageLayout,
          .finalLayout = ds_src->imageLayout,
@@ -4386,6 +4395,8 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
          WRAPPER_LOG(error,
             "Depth/stencil dynamic-rendering resolve is not emulated");
    }
+#undef LOWERED_LOAD
+#undef LOWERED_STORE
 
    VkSubpassDescription subpass = {
       .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
