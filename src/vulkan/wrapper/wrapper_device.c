@@ -123,11 +123,17 @@ wrapper_filter_enabled_extensions(const struct wrapper_device *device,
          "VK_EXT_vertex_attribute_divisor";
    }
 
-   if (device->vk.enabled_extensions.KHR_load_store_op_none &&
-       !device->physical->base_supported_extensions.KHR_load_store_op_none &&
-       device->physical->base_supported_extensions.EXT_load_store_op_none &&
+   /* Also when lowering 1.3: the client may use the core STORE_OP_NONE
+    * without enabling either extension. */
+   if ((device->vk.enabled_extensions.KHR_load_store_op_none ||
+        device->physical->emulate_vulkan13) &&
        !device->vk.enabled_extensions.EXT_load_store_op_none) {
-      enable_extensions[(*enable_extension_count)++] = "VK_EXT_load_store_op_none";
+      if (device->physical->base_supported_extensions.KHR_load_store_op_none) {
+         if (!device->vk.enabled_extensions.KHR_load_store_op_none)
+            enable_extensions[(*enable_extension_count)++] = "VK_KHR_load_store_op_none";
+      } else if (device->physical->base_supported_extensions.EXT_load_store_op_none) {
+         enable_extensions[(*enable_extension_count)++] = "VK_EXT_load_store_op_none";
+      }
    }
 
    if (device->vk.enabled_extensions.EXT_rasterization_order_attachment_access &&
@@ -1679,11 +1685,17 @@ if (pdf2 && pdf2->features.f) { \
       wrapper_create_null_buffer(device);
    }
 
-   device->lower_load_op_none = physical_device->lower_load_op_none &&
-      (device->vk.enabled_extensions.KHR_load_store_op_none ||
-       device->vk.enabled_extensions.EXT_load_store_op_none);
-   device->lower_store_op_none = device->lower_load_op_none &&
-      physical_device->lower_store_op_none;
+   /* STORE_OP_NONE is core in the Vulkan 1.3 the wrapper reports when it
+    * lowers 1.3, so a client may use it without either extension. */
+   bool wants_none_ops = device->vk.enabled_extensions.KHR_load_store_op_none ||
+                         device->vk.enabled_extensions.EXT_load_store_op_none;
+   device->lower_load_op_none = physical_device->lower_load_op_none && wants_none_ops;
+   device->lower_store_op_none = physical_device->lower_store_op_none &&
+      (wants_none_ops || physical_device->emulate_vulkan13);
+   if (device->lower_load_op_none || device->lower_store_op_none)
+      WRAPPER_LOG(info, "Lowering%s%s in render passes and dynamic rendering",
+                  device->lower_load_op_none ? " LOAD_OP_NONE to LOAD" : "",
+                  device->lower_store_op_none ? " STORE_OP_NONE to STORE" : "");
 
    device->emulate_imageless_framebuffer =
       physical_device->emulate_imageless_framebuffer &&
@@ -3322,6 +3334,45 @@ wrapper_CmdPushDescriptorSetWithTemplate2KHR(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdSetDescriptorBufferOffsets2EXT(VkCommandBuffer commandBuffer,
+                                          const VkSetDescriptorBufferOffsetsInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   const struct vk_device_dispatch_table *dt = &wcb->device->dispatch_table;
+   if (!wcb->device->emulate_maintenance6) {
+      dt->CmdSetDescriptorBufferOffsets2EXT(wcb->dispatch_handle, pInfo);
+      return;
+   }
+   if (wrapper_m6_null_layout(wcb, pInfo->layout))
+      return;
+   VkPipelineBindPoint points[3];
+   uint32_t n = wrapper_bind_points_for_stages(pInfo->stageFlags, points);
+   for (uint32_t i = 0; i < n; i++)
+      dt->CmdSetDescriptorBufferOffsetsEXT(wcb->dispatch_handle, points[i], pInfo->layout,
+                                           pInfo->firstSet, pInfo->setCount,
+                                           pInfo->pBufferIndices, pInfo->pOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdBindDescriptorBufferEmbeddedSamplers2EXT(
+   VkCommandBuffer commandBuffer, const VkBindDescriptorBufferEmbeddedSamplersInfoEXT *pInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   const struct vk_device_dispatch_table *dt = &wcb->device->dispatch_table;
+   if (!wcb->device->emulate_maintenance6) {
+      dt->CmdBindDescriptorBufferEmbeddedSamplers2EXT(wcb->dispatch_handle, pInfo);
+      return;
+   }
+   if (wrapper_m6_null_layout(wcb, pInfo->layout))
+      return;
+   VkPipelineBindPoint points[3];
+   uint32_t n = wrapper_bind_points_for_stages(pInfo->stageFlags, points);
+   for (uint32_t i = 0; i < n; i++)
+      dt->CmdBindDescriptorBufferEmbeddedSamplersEXT(wcb->dispatch_handle, points[i],
+                                                     pInfo->layout, pInfo->set);
+}
+
+VKAPI_ATTR void VKAPI_CALL
 wrapper_CmdBindIndexBuffer(VkCommandBuffer commandBuffer, VkBuffer buffer,
                            VkDeviceSize offset, VkIndexType indexType)
 {
@@ -3345,8 +3396,15 @@ wrapper_create_update_template(struct wrapper_device *device,
       dt->CreateDescriptorUpdateTemplate ? dt->CreateDescriptorUpdateTemplate
                                          : dt->CreateDescriptorUpdateTemplateKHR;
 
-   if (!device->emulate_push_descriptor)
+   if (!device->emulate_push_descriptor) {
+      if (device->fold_sets &&
+          pCreateInfo->templateType == VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS) {
+         VkDescriptorUpdateTemplateCreateInfo folded = *pCreateInfo;
+         folded.set = wrapper_fold_set_index(device, folded.pipelineLayout, folded.set);
+         return create_fn(device->dispatch_handle, &folded, pAllocator, pTemplate);
+      }
       return create_fn(device->dispatch_handle, pCreateInfo, pAllocator, pTemplate);
+   }
 
    VkDescriptorUpdateTemplateCreateInfo ci = *pCreateInfo;
    bool is_push =
@@ -3741,7 +3799,7 @@ static void
 wrapper_lower_none_ops(const struct wrapper_device *device, VkAttachmentLoadOp *load,
                        VkAttachmentStoreOp *store)
 {
-   if (*load == VK_ATTACHMENT_LOAD_OP_NONE_KHR)
+   if (device->lower_load_op_none && *load == VK_ATTACHMENT_LOAD_OP_NONE_KHR)
       *load = VK_ATTACHMENT_LOAD_OP_LOAD;
    if (device->lower_store_op_none && *store == VK_ATTACHMENT_STORE_OP_NONE)
       *store = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3755,7 +3813,7 @@ wrapper_CreateRenderPass(VkDevice _device, const VkRenderPassCreateInfo *pCreate
    VkRenderPassCreateInfo info = *pCreateInfo;
    VkAttachmentDescription *attachments = NULL;
 
-   if (device->lower_load_op_none && info.attachmentCount) {
+   if ((device->lower_load_op_none || device->lower_store_op_none) && info.attachmentCount) {
       attachments = malloc(info.attachmentCount * sizeof(*attachments));
       if (!attachments)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -3781,7 +3839,7 @@ wrapper_CreateRenderPass2(VkDevice _device, const VkRenderPassCreateInfo2 *pCrea
    VkRenderPassCreateInfo2 info = *pCreateInfo;
    VkAttachmentDescription2 *attachments = NULL;
 
-   if (device->lower_load_op_none && info.attachmentCount) {
+   if ((device->lower_load_op_none || device->lower_store_op_none) && info.attachmentCount) {
       attachments = malloc(info.attachmentCount * sizeof(*attachments));
       if (!attachments)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
@@ -3945,8 +4003,15 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
    VkRenderingInfo lowered_info;
    VkRenderingAttachmentInfo lowered_colors[WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS];
    VkRenderingAttachmentInfo lowered_depth, lowered_stencil;
-   if (device->lower_load_op_none &&
-       pRenderingInfo->colorAttachmentCount <= WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
+   if ((device->lower_load_op_none || device->lower_store_op_none) &&
+       pRenderingInfo->colorAttachmentCount > WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
+      static bool logged;
+      if (!logged) {
+         logged = true;
+         WRAPPER_LOG(error, "Not lowering NONE load/store ops: %u color attachments",
+                     pRenderingInfo->colorAttachmentCount);
+      }
+   } else if (device->lower_load_op_none || device->lower_store_op_none) {
       lowered_info = *pRenderingInfo;
       for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
          lowered_colors[i] = pRenderingInfo->pColorAttachments[i];
