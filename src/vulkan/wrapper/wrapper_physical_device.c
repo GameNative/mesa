@@ -1107,11 +1107,14 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
          if (driver_id > 0)
          	vk12_prop->driverID = driver_id;
 
-         /* Off by default. DXVK keys only its tiler mode on this driver ID;
-          * Venus is an ID DXVK never matches. */
+         /* DXVK 3 keys only its tiler mode on this driver ID, and on the
+          * Imagination driver that mode samples wrong texels in D3D9 draws
+          * recorded into secondary command buffers. Venus is an ID DXVK never
+          * matches. DXVK 2.x keeps the real ID; the switch overrides both. */
          if (eng && strstr(eng, "DXVK") &&
              vk12_prop->driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY &&
-             !debug_get_bool_option("WRAPPER_DXVK_IMAGINATION_TILER", true)) {
+             !debug_get_bool_option("WRAPPER_DXVK_IMAGINATION_TILER",
+                pdevice->instance->vk.app_info.engine_version < VK_MAKE_VERSION(3, 0, 0))) {
             static bool logged;
             if (!logged) {
                logged = true;
