@@ -6397,15 +6397,20 @@ wrapper_patch_spirv(struct wrapper_device *device, const void *code, size_t *siz
          *size = stripped_size;
       }
    }
-   /* Experiment: Mali r36/r38 fault creating geometry and tessellation
-    * pipelines whose shaders read gl_in[].gl_Position as a loose arrayed
-    * built-in (DXVK); GLSL compilers always emit a gl_PerVertex block. */
+   /* Mali r36/r38 crash creating geometry and tessellation pipelines whose
+    * shaders declare gl_in[].gl_Position as a loose arrayed built-in (DXVK,
+    * vkd3d-proton); the gl_PerVertex block GLSL compilers emit is fine on
+    * every Mali driver, so the rewrite applies to all of them. */
    static int pervertex_blocks = -1;
-   if (pervertex_blocks == -1)
-      pervertex_blocks = debug_get_bool_option("WRAPPER_PERVERTEX_BLOCKS", false);
+   if (pervertex_blocks == -1) {
+      pervertex_blocks = debug_get_bool_option("WRAPPER_PERVERTEX_BLOCKS", true);
+      if (!pervertex_blocks)
+         WRAPPER_LOG(info, "Per-vertex built-ins stay loose (WRAPPER_PERVERTEX_BLOCKS=0)");
+   }
    if (pervertex_blocks) {
       size_t wrapped_size = *size;
-      uint32_t *wrapped = wrap_PerVertex_builtins(patched, &wrapped_size);
+      const char *reason;
+      uint32_t *wrapped = wrap_PerVertex_builtins(patched, &wrapped_size, &reason);
       if (wrapped) {
          static bool logged;
          if (!logged) {
@@ -6415,6 +6420,23 @@ wrapper_patch_spirv(struct wrapper_device *device, const void *code, size_t *siz
          free(patched);
          patched = wrapped;
          *size = wrapped_size;
+      } else if (reason) {
+         /* One line per shape, not per shader; the reasons are literals. */
+         static const char *logged_reasons[8];
+         static simple_mtx_t reasons_mtx = SIMPLE_MTX_INITIALIZER;
+         bool first = true;
+         simple_mtx_lock(&reasons_mtx);
+         for (unsigned i = 0; i < ARRAY_SIZE(logged_reasons) && first; i++) {
+            if (logged_reasons[i] == reason)
+               first = false;
+            else if (!logged_reasons[i]) {
+               logged_reasons[i] = reason;
+               break;
+            }
+         }
+         simple_mtx_unlock(&reasons_mtx);
+         if (first)
+            WRAPPER_LOG(error, "Per-vertex built-ins left loose: %s", reason);
       }
    }
    return patched;

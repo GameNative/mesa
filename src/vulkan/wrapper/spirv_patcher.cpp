@@ -241,12 +241,13 @@ remove_ClipDistance(const uint32_t *pCode, size_t *codeSize)
    return out;
 }
 
-/* DXVK declares gl_in[].gl_Position and the like as loose arrayed variables;
- * GLSL always has them in a gl_PerVertex block. Move each storage class's set
- * into one block and index the block member in every access chain. Gives up,
- * returning NULL, on any use other than an indexed access chain. */
+/* DXVK and vkd3d-proton declare gl_in[].gl_Position and the like as loose
+ * arrayed variables; GLSL always has them in a gl_PerVertex block, and Mali
+ * r36/r38 crash compiling the loose form. Move each storage class's set into
+ * one block and index the block member in every access chain. Returns NULL
+ * when there is nothing to move, or when giving up, with *reason set. */
 uint32_t *
-wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
+wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize, const char **reason)
 {
    const uint32_t OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeArray = 28,
                   OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43, OpFunction = 54,
@@ -254,11 +255,14 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
                   OpMemberDecorate = 72, DecorationBlock = 2;
    const uint32_t StorageInput = 1, StorageOutput = 3;
 
+   *reason = NULL;
    std::vector<uint32_t> code(pCode, pCode + (*codeSize / sizeof(uint32_t)));
    if (code.size() < 5)
       return NULL;
    std::vector<spirv_insn> insns = parse_instructions(code);
 
+   const uint32_t OpDecorateId = 332, OpDecorateString = 5632;
+   std::unordered_set<uint32_t> builtin_structs; /* structs with built-in members */
    unsigned entry_points = 0;
    bool stage_ok = false, tcs = false;
    std::map<uint32_t, uint32_t> builtin; /* variable -> BuiltIn */
@@ -277,7 +281,7 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
       if (!first_annotation && (in.opcode == OpCode::OpDecorate || in.opcode == OpMemberDecorate))
          first_annotation = in.offset;
       if (in.opcode == OpMemberDecorate && in.length >= 4 && w[3] == Decoration::Builtin)
-         return NULL; /* already has a built-in block */
+         builtin_structs.insert(w[1]);
       if (in.opcode == OpCode::OpDecorate && in.length == 4 && w[2] == Decoration::Builtin &&
           (w[3] == 0 || w[3] == 1 || w[3] == 3 || w[3] == 4)) /* Position PointSize Clip Cull */
          builtin[w[1]] = w[3];
@@ -295,6 +299,20 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
    if (entry_points != 1 || !stage_ok || builtin.empty() || !first_function || !first_annotation)
       return NULL;
 
+   /* A storage class that already has a built-in block keeps its loose
+    * variables: an interface may hold only one such block. */
+   std::unordered_set<uint32_t> has_block;
+   for (const spirv_insn &in : insns) {
+      const uint32_t *w = &code[in.offset];
+      if (in.opcode != OpVariable || in.length < 4 || !pointers.count(w[1]))
+         continue;
+      uint32_t t = pointers[w[1]].second;
+      if (arrays.count(t))
+         t = arrays[t].first;
+      if (builtin_structs.count(t))
+         has_block.insert(w[3]);
+   }
+
    struct group {
       std::vector<uint32_t> vars, elems;
       uint32_t length_id = 0, length = 0, var = 0;
@@ -309,14 +327,19 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
       auto arr = arrays.find(pointers[w[1]].second);
       /* Only tessellation control outputs are per vertex: a clip distance
        * output elsewhere is an array of its own. */
-      if ((sc != StorageInput && !(sc == StorageOutput && tcs)) || arr == arrays.end())
+      if ((sc != StorageInput && !(sc == StorageOutput && tcs)) || arr == arrays.end() ||
+          has_block.count(sc))
          continue;
-      if (!constants.count(arr->second.second))
+      if (!constants.count(arr->second.second)) {
+         *reason = "an array length that is not a plain constant";
          return NULL;
+      }
       group &g = groups[sc];
       uint32_t length = constants[arr->second.second];
-      if (!g.vars.empty() && g.length != length)
+      if (!g.vars.empty() && g.length != length) {
+         *reason = "per-vertex arrays of different lengths";
          return NULL;
+      }
       g.length = length;
       g.length_id = arr->second.second;
       moved[w[2]] = {sc, (uint32_t)g.vars.size()};
@@ -347,9 +370,21 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
       types.push_back(((2u + g.vars.size()) << 16) | OpTypeStruct);
       types.push_back(strct);
       types.insert(types.end(), g.elems.begin(), g.elems.end());
-      for (size_t m = 0; m < g.vars.size(); m++)
+      for (size_t m = 0; m < g.vars.size(); m++) {
          annotations.insert(annotations.end(), {(5u << 16) | OpMemberDecorate, strct, (uint32_t)m,
                                                 Decoration::Builtin, builtin[g.vars[m]]});
+         /* Other decorations (Invariant on a hull shader output) move to
+          * the member. */
+         for (const spirv_insn &in : insns) {
+            const uint32_t *w = &code[in.offset];
+            if (in.opcode != OpCode::OpDecorate || in.length < 3 || w[1] != g.vars[m] ||
+                (in.length == 4 && w[2] == Decoration::Builtin))
+               continue;
+            annotations.push_back(((in.length + 1) << 16) | OpMemberDecorate);
+            annotations.insert(annotations.end(), {strct, (uint32_t)m});
+            annotations.insert(annotations.end(), w + 2, w + in.length);
+         }
+      }
       annotations.insert(annotations.end(), {(3u << 16) | OpCode::OpDecorate, strct, DecorationBlock});
       types.insert(types.end(), {(4u << 16) | OpTypeArray, arr, strct, g.length_id});
       types.insert(types.end(), {(4u << 16) | OpTypePointer, ptr, kv.first, arr});
@@ -384,10 +419,12 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
          continue;
       }
       if ((in.opcode == OpName || in.opcode == OpCode::OpDecorate) && in.length >= 2 &&
-          moved.count(w[1])) {
-         if (in.opcode == OpCode::OpDecorate && !(in.length == 4 && w[2] == Decoration::Builtin))
-            return NULL; /* another decoration would have to move to the member */
+          moved.count(w[1]))
          continue;
+      if ((in.opcode == OpDecorateId || in.opcode == OpDecorateString) && in.length >= 2 &&
+          moved.count(w[1])) {
+         *reason = "an id or string decoration on a per-vertex built-in";
+         return NULL;
       }
       if (in.opcode == OpVariable && in.length >= 4 && moved.count(w[2]))
          continue;
@@ -412,8 +449,10 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
       default: break;
       }
       for (size_t i = from ? from : in.length; i < in.length; i++)
-         if (moved.count(w[i]))
-            return NULL; /* a whole-array load or store */
+         if (moved.count(w[i])) {
+            *reason = "a per-vertex built-in used other than through an indexed access chain";
+            return NULL;
+         }
       out.insert(out.end(), w, w + in.length);
    }
    out.insert(out.begin() + types_at, types.begin(), types.end());
