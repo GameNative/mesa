@@ -5024,7 +5024,7 @@ wrapper_tracks_shader_code(const struct wrapper_device *device)
 {
    return device->emulate_dynamic_stride || device->emulate_vertex_divisor ||
           device->emulate_eds || device->emulate_eds2 || device->fold_sets ||
-          device->emulate_push_constants;
+          device->emulate_push_constants || wrapper_trace_pipelines;
 }
 
 static bool
@@ -5507,6 +5507,11 @@ wrapper_create_graphics_pipelines(VkDevice _device, VkPipelineCache pipelineCach
    bool stride_emulated = false;
    for (uint32_t i = 0; i < createInfoCount && !stride_emulated; i++)
       stride_emulated = wrapper_stride_wants(device, &driver_infos[i]);
+
+   if (unlikely(wrapper_trace_pipelines) && result == VK_SUCCESS)
+      for (uint32_t i = 0; i < createInfoCount; i++)
+         wrapper_trace_pipeline_create(device, &driver_infos[i],
+                                       wrapper_stride_wants(device, &driver_infos[i]));
 
    wrapper_call_phase("vkCreateGraphicsPipelines (in the driver)");
    if (result != VK_SUCCESS) {
@@ -6368,8 +6373,13 @@ wrapper_patch_spirv(struct wrapper_device *device, const void *code, size_t *siz
    if (wrapper_no_remove_clip_distance == -1)
       wrapper_no_remove_clip_distance = getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE") && atoi(getenv("WRAPPER_NO_REMOVE_CLIP_DISTANCE"));
 
-   if (wrapper_no_patch_OpConstComp == -1)
+   if (wrapper_no_patch_OpConstComp == -1) {
       wrapper_no_patch_OpConstComp = getenv("WRAPPER_NO_PATCH_OPCONSTCOMP") && atoi(getenv("WRAPPER_NO_PATCH_OPCONSTCOMP"));
+      if (wrapper_no_remove_clip_distance || wrapper_no_patch_OpConstComp)
+         WRAPPER_LOG(info, "SPIR-V patches off:%s%s",
+                     wrapper_no_remove_clip_distance ? " clip distance removal" : "",
+                     wrapper_no_patch_OpConstComp ? " spec constant composites" : "");
+   }
 
    uint32_t *patched = malloc(*size);
    if (!patched)
@@ -6385,6 +6395,26 @@ wrapper_patch_spirv(struct wrapper_device *device, const void *code, size_t *siz
          free(patched);
          patched = stripped;
          *size = stripped_size;
+      }
+   }
+   /* Experiment: Mali r36/r38 fault creating geometry and tessellation
+    * pipelines whose shaders read gl_in[].gl_Position as a loose arrayed
+    * built-in (DXVK); GLSL compilers always emit a gl_PerVertex block. */
+   static int pervertex_blocks = -1;
+   if (pervertex_blocks == -1)
+      pervertex_blocks = debug_get_bool_option("WRAPPER_PERVERTEX_BLOCKS", false);
+   if (pervertex_blocks) {
+      size_t wrapped_size = *size;
+      uint32_t *wrapped = wrap_PerVertex_builtins(patched, &wrapped_size);
+      if (wrapped) {
+         static bool logged;
+         if (!logged) {
+            logged = true;
+            WRAPPER_LOG(info, "Moving arrayed per-vertex built-ins into gl_PerVertex blocks");
+         }
+         free(patched);
+         patched = wrapped;
+         *size = wrapped_size;
       }
    }
    return patched;

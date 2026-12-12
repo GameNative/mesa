@@ -241,7 +241,191 @@ remove_ClipDistance(const uint32_t *pCode, size_t *codeSize)
    return out;
 }
 
-void 
+/* DXVK declares gl_in[].gl_Position and the like as loose arrayed variables;
+ * GLSL always has them in a gl_PerVertex block. Move each storage class's set
+ * into one block and index the block member in every access chain. Gives up,
+ * returning NULL, on any use other than an indexed access chain. */
+uint32_t *
+wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
+{
+   const uint32_t OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeArray = 28,
+                  OpTypeStruct = 30, OpTypePointer = 32, OpConstant = 43, OpFunction = 54,
+                  OpVariable = 59, OpAccessChain = 65, OpInBoundsAccessChain = 66,
+                  OpMemberDecorate = 72, DecorationBlock = 2;
+   const uint32_t StorageInput = 1, StorageOutput = 3;
+
+   std::vector<uint32_t> code(pCode, pCode + (*codeSize / sizeof(uint32_t)));
+   if (code.size() < 5)
+      return NULL;
+   std::vector<spirv_insn> insns = parse_instructions(code);
+
+   unsigned entry_points = 0;
+   bool stage_ok = false;
+   std::map<uint32_t, uint32_t> builtin; /* variable -> BuiltIn */
+   std::map<uint32_t, std::pair<uint32_t, uint32_t>> pointers, arrays;
+   std::map<uint32_t, uint32_t> constants;
+   uint32_t int_type = 0;
+   size_t first_function = 0, first_annotation = 0;
+   for (const spirv_insn &in : insns) {
+      const uint32_t *w = &code[in.offset];
+      if (in.opcode == OpEntryPoint) {
+         entry_points++;
+         /* TessellationControl, TessellationEvaluation, Geometry */
+         stage_ok = w[1] >= 1 && w[1] <= 3;
+      }
+      if (!first_annotation && (in.opcode == OpCode::OpDecorate || in.opcode == OpMemberDecorate))
+         first_annotation = in.offset;
+      if (in.opcode == OpMemberDecorate && in.length >= 4 && w[3] == Decoration::Builtin)
+         return NULL; /* already has a built-in block */
+      if (in.opcode == OpCode::OpDecorate && in.length == 4 && w[2] == Decoration::Builtin &&
+          (w[3] == 0 || w[3] == 1 || w[3] == 3 || w[3] == 4)) /* Position PointSize Clip Cull */
+         builtin[w[1]] = w[3];
+      if (in.opcode == OpTypeInt && in.length == 4 && w[2] == 32 && !int_type)
+         int_type = w[1];
+      if (in.opcode == OpTypePointer && in.length == 4)
+         pointers[w[1]] = {w[2], w[3]};
+      if (in.opcode == OpTypeArray && in.length == 4)
+         arrays[w[1]] = {w[2], w[3]};
+      if (in.opcode == OpConstant && in.length == 4)
+         constants[w[2]] = w[3];
+      if (in.opcode == OpFunction && !first_function)
+         first_function = in.offset;
+   }
+   if (entry_points != 1 || !stage_ok || builtin.empty() || !first_function || !first_annotation)
+      return NULL;
+
+   struct group {
+      std::vector<uint32_t> vars, elems;
+      uint32_t length_id = 0, length = 0, var = 0;
+   };
+   std::map<uint32_t, group> groups; /* storage class -> group */
+   std::map<uint32_t, std::pair<uint32_t, uint32_t>> moved; /* old var -> storage, member */
+   for (const spirv_insn &in : insns) {
+      const uint32_t *w = &code[in.offset];
+      if (in.opcode != OpVariable || in.length < 4 || !builtin.count(w[2]) || !pointers.count(w[1]))
+         continue;
+      uint32_t sc = w[3];
+      auto arr = arrays.find(pointers[w[1]].second);
+      if ((sc != StorageInput && sc != StorageOutput) || arr == arrays.end())
+         continue;
+      if (!constants.count(arr->second.second))
+         return NULL;
+      group &g = groups[sc];
+      uint32_t length = constants[arr->second.second];
+      if (!g.vars.empty() && g.length != length)
+         return NULL;
+      g.length = length;
+      g.length_id = arr->second.second;
+      moved[w[2]] = {sc, (uint32_t)g.vars.size()};
+      g.vars.push_back(w[2]);
+      g.elems.push_back(arr->second.first);
+   }
+   if (moved.empty())
+      return NULL;
+
+   uint32_t bound = code[3];
+   std::vector<uint32_t> types, annotations;
+   if (!int_type) {
+      int_type = bound++;
+      types.insert(types.end(), {(4u << 16) | OpTypeInt, int_type, 32, 0});
+   }
+   std::vector<uint32_t> member_const;
+   size_t members = 0;
+   for (auto &kv : groups)
+      members = std::max(members, kv.second.vars.size());
+   for (uint32_t m = 0; m < members; m++) {
+      member_const.push_back(bound++);
+      types.insert(types.end(), {(4u << 16) | OpConstant, int_type, member_const.back(), m});
+   }
+   for (auto &kv : groups) {
+      group &g = kv.second;
+      uint32_t strct = bound++, arr = bound++, ptr = bound++;
+      g.var = bound++;
+      types.push_back(((2u + g.vars.size()) << 16) | OpTypeStruct);
+      types.push_back(strct);
+      types.insert(types.end(), g.elems.begin(), g.elems.end());
+      for (size_t m = 0; m < g.vars.size(); m++)
+         annotations.insert(annotations.end(), {(5u << 16) | OpMemberDecorate, strct, (uint32_t)m,
+                                                Decoration::Builtin, builtin[g.vars[m]]});
+      annotations.insert(annotations.end(), {(3u << 16) | OpCode::OpDecorate, strct, DecorationBlock});
+      types.insert(types.end(), {(4u << 16) | OpTypeArray, arr, strct, g.length_id});
+      types.insert(types.end(), {(4u << 16) | OpTypePointer, ptr, kv.first, arr});
+      types.insert(types.end(), {(4u << 16) | OpVariable, ptr, g.var, kv.first});
+   }
+
+   std::vector<uint32_t> out(code.begin(), code.begin() + 5);
+   size_t annotations_at = 0, types_at = 0;
+   for (const spirv_insn &in : insns) {
+      const uint32_t *w = &code[in.offset];
+      if (in.offset == first_annotation)
+         annotations_at = out.size();
+      if (in.offset == first_function)
+         types_at = out.size();
+      if (in.opcode == OpEntryPoint) {
+         size_t i = 3;
+         while (i < in.length && (w[i] >> 24))
+            i++;
+         i++; /* the word holding the terminating zero */
+         std::vector<uint32_t> ep(w, w + std::min<size_t>(i, in.length));
+         std::unordered_set<uint32_t> added;
+         for (; i < in.length; i++) {
+            auto it = moved.find(w[i]);
+            if (it == moved.end()) {
+               ep.push_back(w[i]);
+            } else if (added.insert(it->second.first).second) {
+               ep.push_back(groups[it->second.first].var);
+            }
+         }
+         ep[0] = ((uint32_t)ep.size() << 16) | OpEntryPoint;
+         out.insert(out.end(), ep.begin(), ep.end());
+         continue;
+      }
+      if ((in.opcode == OpName || in.opcode == OpCode::OpDecorate) && in.length >= 2 &&
+          moved.count(w[1])) {
+         if (in.opcode == OpCode::OpDecorate && !(in.length == 4 && w[2] == Decoration::Builtin))
+            return NULL; /* another decoration would have to move to the member */
+         continue;
+      }
+      if (in.opcode == OpVariable && in.length >= 4 && moved.count(w[2]))
+         continue;
+      if ((in.opcode == OpAccessChain || in.opcode == OpInBoundsAccessChain) && in.length >= 5 &&
+          moved.count(w[3])) {
+         auto m = moved[w[3]];
+         out.push_back(((in.length + 1) << 16) | in.opcode);
+         out.insert(out.end(), {w[1], w[2], groups[m.first].var, w[4], member_const[m.second]});
+         out.insert(out.end(), w + 5, w + in.length);
+         continue;
+      }
+      /* Instructions that can take a pointer operand; literals elsewhere
+       * (execution modes, constants) may equal a moved id. */
+      size_t from = 0;
+      switch (in.opcode) {
+      case 12: from = 5; break;                    /* OpExtInst */
+      case 57: from = 4; break;                    /* OpFunctionCall */
+      case 61: case 65: case 66: case 67: case 83: /* OpLoad, chains, OpCopyObject */
+      case 169: case 245:                          /* OpSelect, OpPhi */
+         from = 3; break;
+      case 62: case 63: case 64: from = 1; break;  /* OpStore, OpCopyMemory(Sized) */
+      default: break;
+      }
+      for (size_t i = from ? from : in.length; i < in.length; i++)
+         if (moved.count(w[i]))
+            return NULL; /* a whole-array load or store */
+      out.insert(out.end(), w, w + in.length);
+   }
+   out.insert(out.begin() + types_at, types.begin(), types.end());
+   out.insert(out.begin() + annotations_at, annotations.begin(), annotations.end());
+   out[3] = bound;
+
+   uint32_t *result = (uint32_t *)malloc(out.size() * sizeof(uint32_t));
+   if (!result)
+      return NULL;
+   memcpy(result, out.data(), out.size() * sizeof(uint32_t));
+   *codeSize = out.size() * sizeof(uint32_t);
+   return result;
+}
+
+void
 patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, uint32_t codeSize)
 {
    std::unordered_set<uint32_t> bool_constants;

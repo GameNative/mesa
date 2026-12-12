@@ -511,6 +511,11 @@ void wrapper_trace_init(void);
 void wrapper_trace(const char *fmt, ...) PRINTFLIKE(1, 2);
 void wrapper_trace_pipeline(struct wrapper_device *device, VkPipeline pipeline,
                             const VkGraphicsPipelineCreateInfo *info);
+/* WRAPPER_TRACE=pipelines: what the driver gets for each geometry or
+ * tessellation pipeline, logged before the driver call. */
+extern bool wrapper_trace_pipelines;
+void wrapper_trace_pipeline_create(struct wrapper_device *device,
+                                   const VkGraphicsPipelineCreateInfo *info, bool variants);
 void wrapper_trace_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage,
                            VkPipelineStageFlags dst_stage, uint32_t memory_count,
                            uint32_t buffer_count, uint32_t image_count,
