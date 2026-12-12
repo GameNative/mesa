@@ -390,19 +390,33 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->dispatch_table.GetPhysicalDeviceProperties2(
          pdevice->dispatch_handle, &pdevice->properties2);
 
-      /* Only DXVK needs the raised limit; vkd3d-proton works within the real
-       * one. The raised limit is not real storage: DXVK's independent GPL
-       * layouts push 224 bytes and overrun the driver's command buffer. */
+      /* DXVK requires 256 bytes of push constants. vkd3d-proton sizes its root
+       * signatures to the real limit, so it keeps that. Layouts that do not fit
+       * the driver get their push constants from a uniform buffer the wrapper
+       * owns (wrapper_push_ubo.c); with WRAPPER_EMULATE_PUSH_CONSTANTS=0 the
+       * bytes past the driver limit are dropped instead. */
       const char *engine = pdevice->instance->vk.app_info.engine_name;
-      pdevice->raises_push_constant_limit =
-         pdevice->driver_properties.driverID == VK_DRIVER_ID_SAMSUNG_PROPRIETARY &&
-         pdevice->properties2.properties.limits.maxPushConstantsSize < 256 &&
+      const VkPhysicalDeviceLimits *pc_limits = &pdevice->properties2.properties.limits;
+      pdevice->raises_push_constant_limit = pc_limits->maxPushConstantsSize < 256 &&
          !(engine && strstr(engine, "vkd3d"));
-      if (pdevice->raises_push_constant_limit &&
-          pdevice->vk.supported_extensions.EXT_graphics_pipeline_library) {
-         WRAPPER_LOG(info, "Hiding VK_EXT_graphics_pipeline_library: the driver stores only %u bytes of push constants",
-                     pdevice->properties2.properties.limits.maxPushConstantsSize);
-         pdevice->vk.supported_extensions.EXT_graphics_pipeline_library = false;
+      pdevice->emulate_push_constants = pdevice->raises_push_constant_limit &&
+         pc_limits->maxBoundDescriptorSets > 1 &&
+         pc_limits->maxDescriptorSetUniformBuffersDynamic > 0 &&
+         debug_get_bool_option("WRAPPER_EMULATE_PUSH_CONSTANTS", true);
+      if (pdevice->raises_push_constant_limit) {
+         /* Library pipelines and descriptor buffers cannot take the wrapper's
+          * uniform buffer set. */
+         if (pdevice->vk.supported_extensions.EXT_graphics_pipeline_library) {
+            WRAPPER_LOG(info, "Hiding VK_EXT_graphics_pipeline_library: the driver stores only %u bytes of push constants",
+                        pc_limits->maxPushConstantsSize);
+            pdevice->vk.supported_extensions.EXT_graphics_pipeline_library = false;
+         }
+         if (pdevice->emulate_push_constants) {
+            pdevice->vk.supported_extensions.EXT_descriptor_buffer = false;
+            /* 8/16-bit members of a uniform block need other features. */
+            supported_features->storagePushConstant8 = false;
+            supported_features->storagePushConstant16 = false;
+         }
       }
 
       /* Raising the reported core version above the base ICD requires
@@ -412,14 +426,23 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          wrapper_core13_wanted(pdevice, instance->vk.app_info.engine_name);
       if (pdevice->emulate_vulkan13)
          wrapper_core13_init_physical_device(pdevice);
-      pdevice->fold_sets = pdevice->emulate_vulkan13 &&
-         instance->vk.app_info.engine_name &&
-         strstr(instance->vk.app_info.engine_name, "vkd3d") &&
-         pdevice->properties2.properties.limits.maxBoundDescriptorSets < 8 &&
+      /* Without mutable descriptors vkd3d-proton binds six bindless sets, a
+       * seventh for raw SSBOs when minStorageBufferOffsetAlignment <= 16, a
+       * static sampler set and a root descriptor set. With mutable
+       * descriptors it needs at most five, which every driver here has. */
+      const VkPhysicalDeviceLimits *limits = &pdevice->properties2.properties.limits;
+      pdevice->fold_target_sets = limits->minStorageBufferOffsetAlignment <= 16 ? 9 : 8;
+      pdevice->fold_sets = engine && strstr(engine, "vkd3d") &&
+         !pdevice->base_supported_extensions.EXT_mutable_descriptor_type &&
+         !pdevice->base_supported_extensions.VALVE_mutable_descriptor_type &&
+         limits->maxBoundDescriptorSets < pdevice->fold_target_sets &&
          debug_get_bool_option("WRAPPER_FOLD_DESCRIPTOR_SETS", true);
-      if (pdevice->fold_sets)
-         WRAPPER_LOG(info, "Reporting 8 descriptor sets (driver has %u); bindless sets are folded",
-                     pdevice->properties2.properties.limits.maxBoundDescriptorSets);
+      if (pdevice->fold_sets) {
+         if (!pdevice->emulate_vulkan13)
+            wrapper_query_descriptor_indexing_limits(pdevice);
+         WRAPPER_LOG(info, "Reporting %u descriptor sets (driver has %u); bindless sets are folded",
+                     pdevice->fold_target_sets, limits->maxBoundDescriptorSets);
+      }
 
       pdevice->dispatch_table.GetPhysicalDeviceMemoryProperties(
          pdevice->dispatch_handle, &pdevice->memory_properties);
@@ -455,6 +478,28 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
                            "(base driver lacks it; resets go through a command buffer)");
          pdevice->vk.supported_extensions.EXT_host_query_reset = true;
          supported_features->hostQueryReset = true;
+      }
+
+      /* Subgroup operations used to be hidden from every client. Only the
+       * Qualcomm proprietary driver keeps that; elsewhere the driver's own
+       * subgroup support is reported. */
+      pdevice->keep_subgroup_mask = debug_get_bool_option("WRAPPER_HIDE_SUBGROUP_OPS",
+         pdevice->driver_properties.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
+      if (pdevice->keep_subgroup_mask)
+         WRAPPER_LOG(info, "Hiding subgroup operations");
+
+      /* DXVK 3 requires both features but never sets the stage flags or
+       * required-size structs that depend on them. No required size is
+       * offered (requiredSubgroupSizeStages = 0). */
+      if (pdevice->emulate_vulkan13 && strstr(engine_name, "DXVK") &&
+          !pdevice->base_supported_extensions.EXT_subgroup_size_control &&
+          pdevice->vk.properties.subgroupSize) {
+         WRAPPER_LOG(info, "Reporting subgroupSizeControl and computeFullSubgroups for DXVK "
+                     "(subgroup size %u to %u)", pdevice->vk.properties.minSubgroupSize,
+                     pdevice->vk.properties.maxSubgroupSize);
+         supported_features->subgroupSizeControl = true;
+         supported_features->computeFullSubgroups = true;
+         pdevice->vk.properties.requiredSubgroupSizeStages = 0;
       }
 
       /* HACK: Specific prop drivers workarounds for Adreno and Mali GPUs */
@@ -498,6 +543,16 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
             supported_features->dualSrcBlend = true;
             supported_features->multiDrawIndirect = true;
          }
+         /* Heap-indexed reads return zero through vkd3d-proton's descriptor
+          * buffer path on Mali r54; vkd3d's descriptor set path is fine.
+          * DXVK never picks descriptor buffers on this driver. */
+         if (is_vkd3d && pdevice->vk.supported_extensions.EXT_descriptor_buffer &&
+             !debug_get_bool_option("WRAPPER_VKD3D_DESCRIPTOR_BUFFER", false)) {
+            WRAPPER_LOG(info, "Hiding VK_EXT_descriptor_buffer from vkd3d-proton "
+                        "(WRAPPER_VKD3D_DESCRIPTOR_BUFFER=1 exposes it)");
+            pdevice->vk.supported_extensions.EXT_descriptor_buffer = false;
+            supported_features->descriptorBuffer = false;
+         }
          /* Spoof both vertex_attribute_divisor extensions as supported. Mali r51
           * exposes KHR (we forward that); r44 exposes neither, so we advertise
           * it purely to get vkd3d past its requirement check. Advertising BOTH
@@ -532,10 +587,11 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
          pdevice->vk.supported_extensions.EXT_extended_dynamic_state3 = false;
       }
 
-      /* zink needs VK_EXT_depth_clip_enable for GL_ARB_depth_clamp (GL 3.2).
-       * D3D clients fall back to depth clamp themselves. */
-      if (!strstr(engine_name, "DXVK") && !strstr(engine_name, "vkd3d") &&
-          !pdevice->base_supported_extensions.EXT_depth_clip_enable &&
+      /* zink needs VK_EXT_depth_clip_enable for GL_ARB_depth_clamp (GL 3.2) and
+       * DXVK 3 refuses adapters without it. vkd3d-proton maps D3D12 clip state
+       * to depthClampEnable on its own without the extension, which is the same
+       * mapping as this emulation. */
+      if (!pdevice->base_supported_extensions.EXT_depth_clip_enable &&
           pdevice->base_supported_features.depthClamp &&
           debug_get_bool_option("WRAPPER_EMULATE_DEPTH_CLIP_ENABLE", true)) {
          WRAPPER_LOG(info, "Emulating VK_EXT_depth_clip_enable with depthClampEnable");
@@ -582,10 +638,43 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       {
          bool is_d3d = strstr(engine_name, "DXVK") || strstr(engine_name, "vkd3d");
          if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance5) {
-            WRAPPER_LOG(info, "Faking VK_KHR_maintenance5 (base driver lacks it)");
+            WRAPPER_LOG(info, "Emulating VK_KHR_maintenance5 (base driver lacks it)");
             pdevice->vk.supported_extensions.KHR_maintenance5 = true;
-            if (strstr(engine_name, "DXVK"))
-               supported_features->maintenance5 = true;
+            supported_features->maintenance5 = true;
+         }
+
+         /* vkd3d-proton 3.2 and DXVK 3 refuse devices without maintenance6.
+          * Both only bind index buffers with VK_NULL_HANDLE and use the *2
+          * command variants, which the wrapper implements on top of the
+          * maintenance5 / 1.0 commands. */
+         if (is_d3d && !pdevice->base_supported_extensions.KHR_maintenance6 &&
+             pdevice->vk.supported_extensions.KHR_maintenance5 &&
+             debug_get_bool_option("WRAPPER_EMULATE_MAINTENANCE6", true)) {
+            WRAPPER_LOG(info, "Emulating VK_KHR_maintenance6 (base driver lacks it)");
+            pdevice->emulate_maintenance6 = true;
+            pdevice->vk.supported_extensions.KHR_maintenance6 = true;
+            supported_features->maintenance6 = true;
+         }
+      }
+
+      /* LOAD_OP_NONE and STORE_OP_NONE share their values across the KHR, EXT
+       * and core names, so a driver with only the EXT extension handles the
+       * KHR name once the EXT extension is enabled. Without either, NONE
+       * becomes LOAD/STORE: the attachment keeps its contents, at the cost of
+       * a load and a write-back the client asked to skip. */
+      if (!pdevice->base_supported_extensions.KHR_load_store_op_none &&
+          debug_get_bool_option("WRAPPER_EMULATE_LOAD_STORE_OP_NONE", true)) {
+         pdevice->vk.supported_extensions.KHR_load_store_op_none = true;
+         if (pdevice->base_supported_extensions.EXT_load_store_op_none) {
+            WRAPPER_LOG(info, "Exposing VK_EXT_load_store_op_none as VK_KHR_load_store_op_none");
+         } else {
+            pdevice->lower_load_op_none = true;
+            pdevice->lower_store_op_none =
+               pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_3 &&
+               !pdevice->base_supported_extensions.QCOM_render_pass_store_ops;
+            pdevice->vk.supported_extensions.EXT_load_store_op_none = true;
+            WRAPPER_LOG(info, "Emulating VK_KHR_load_store_op_none: LOAD_OP_NONE becomes LOAD%s",
+                        pdevice->lower_store_op_none ? ", STORE_OP_NONE becomes STORE" : "");
          }
       }
 
@@ -809,10 +898,11 @@ wrapper_GetPhysicalDeviceProperties(VkPhysicalDevice physicalDevice,
    if (api_version > 0)
       pProperties->apiVersion = api_version;
    if (pdevice->fold_sets)
-      pProperties->limits.maxBoundDescriptorSets = 8;
+      pProperties->limits.maxBoundDescriptorSets = pdevice->fold_target_sets;
+   else if (pdevice->emulate_push_constants)
+      pProperties->limits.maxBoundDescriptorSets--;
 
-   /* See wrapper_GetPhysicalDeviceProperties2: bump push constant size to the
-    * DXVK-required minimum on Xclipse. */
+   /* See wrapper_GetPhysicalDeviceProperties2. */
    if (pdevice->raises_push_constant_limit)
       pProperties->limits.maxPushConstantsSize = 256;
 }
@@ -895,14 +985,13 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
    if (api_version > 0)
       pProperties->properties.apiVersion = api_version;
    if (pdevice->fold_sets)
-      pProperties->properties.limits.maxBoundDescriptorSets = 8;
+      pProperties->properties.limits.maxBoundDescriptorSets = pdevice->fold_target_sets;
+   else if (pdevice->emulate_push_constants)
+      pProperties->properties.limits.maxBoundDescriptorSets--;
 
    /* DXVK 2.6+ requires maxPushConstantsSize >= 256 (its unified "push data"
-    * model) and skips the adapter otherwise. Xclipse reports less; the RDNA
-    * hardware underneath handles 256 (desktop AMD reports it), Samsung's driver
-    * just reports conservatively -- bump it so DXVK proceeds. NOTE: unlike the
-    * extension fakes, this is a real driver limit; if the driver enforces it in
-    * vkCreatePipelineLayout this will surface as pipeline-creation failures. */
+    * model) and skips the adapter otherwise. Layouts past the driver's own
+    * limit are emulated, see wrapper_push_ubo.c. */
    if (pdevice->raises_push_constant_limit)
       pProperties->properties.limits.maxPushConstantsSize = 256;
 
@@ -991,8 +1080,20 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       {
          VkPhysicalDeviceVulkan11Properties *vk11_prop =
               (VkPhysicalDeviceVulkan11Properties *)prop;
-         vk11_prop->subgroupSupportedOperations = 0;
-         vk11_prop->subgroupSupportedStages = 0;
+         if (pdevice->keep_subgroup_mask) {
+            vk11_prop->subgroupSupportedOperations = 0;
+            vk11_prop->subgroupSupportedStages = 0;
+         }
+         break;
+      }
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES:
+      {
+         if (!pdevice->emulate_maintenance6)
+            break;
+         VkPhysicalDeviceMaintenance6Properties *m6 = (void *)prop;
+         m6->blockTexelViewCompatibleMultipleLayers = VK_FALSE;
+         m6->maxCombinedImageSamplerDescriptorCount = 3;
+         m6->fragmentShadingRateClampCombinerInputs = VK_FALSE;
          break;
       }
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES:
@@ -1015,7 +1116,23 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
 
          if (driver_id > 0)
          	vk12_prop->driverID = driver_id;
-         
+
+         /* DXVK 3 keys only its tiler mode on this driver ID, and on the
+          * Imagination driver that mode samples wrong texels in D3D9 draws
+          * recorded into secondary command buffers. Venus is an ID DXVK never
+          * matches. DXVK 2.x keeps the real ID; the switch overrides both. */
+         if (eng && strstr(eng, "DXVK") &&
+             vk12_prop->driverID == VK_DRIVER_ID_IMAGINATION_PROPRIETARY &&
+             !debug_get_bool_option("WRAPPER_DXVK_IMAGINATION_TILER",
+                pdevice->instance->vk.app_info.engine_version < VK_MAKE_VERSION(3, 0, 0))) {
+            static bool logged;
+            if (!logged) {
+               logged = true;
+               WRAPPER_LOG(info, "Hiding the Imagination driver ID from DXVK, so it leaves tiler mode off");
+            }
+            vk12_prop->driverID = VK_DRIVER_ID_MESA_VENUS;
+         }
+
          asprintf(&driver_info, "%d.%d.%d", 
             VK_VERSION_MAJOR(pProperties->properties.driverVersion),
             VK_VERSION_MINOR(pProperties->properties.driverVersion),
@@ -1057,8 +1174,10 @@ wrapper_GetPhysicalDeviceProperties2(VkPhysicalDevice physicalDevice,
       {
          VkPhysicalDeviceSubgroupProperties *subgroup_prop =
               (VkPhysicalDeviceSubgroupProperties *)prop;
-         subgroup_prop->supportedOperations = 0;
-         subgroup_prop->supportedStages = 0;
+         if (pdevice->keep_subgroup_mask) {
+            subgroup_prop->supportedOperations = 0;
+            subgroup_prop->supportedStages = 0;
+         }
          break;
       }
       default:

@@ -735,6 +735,7 @@ static void *
 bcn_tools_worker(void *arg)
 {
    struct wrapper_device *device = arg;
+   wrapper_call_enter("wrapper BCn tools worker thread");
    pthread_mutex_lock(&device->bcn_tool_lock);
    while (!device->bcn_tool_stop) {
       int slot = -1;

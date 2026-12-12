@@ -99,11 +99,16 @@ struct job {
    astcenc_error result;
 };
 
+extern "C" const char *wrapper_call_enter(const char *name);
+extern "C" void wrapper_call_leave(const char **prev);
+
 void *
 run_job(void *arg)
 {
    job *j = static_cast<job *>(arg);
+   const char *outer = wrapper_call_enter("wrapper ASTC encode");
    j->result = astcenc_compress_image(j->ctx, j->image, j->swizzle, j->out, j->len, j->index);
+   wrapper_call_leave(&outer);
    return nullptr;
 }
 

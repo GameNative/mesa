@@ -332,6 +332,7 @@ static void *
 decompression_routine(void *args)
 {
    struct decompression_params *params = args;
+   WRAPPER_CALL("wrapper BCn CPU decode");
 
    char *dst_base = params->dst;
    int block_size = get_block_size(params->format);

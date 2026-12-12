@@ -18,6 +18,7 @@
 /* Limit advertised for emulated VK_KHR_push_descriptor. 32 is the common
  * hardware value and comfortably covers what vkd3d/DXVK push. */
 #define WRAPPER_MAX_PUSH_DESCRIPTORS 32
+#define WRAPPER_NULL_BUFFER_SIZE (64 * 1024)
 
 extern const struct vk_instance_extension_table wrapper_instance_extensions;
 extern const struct vk_device_extension_table wrapper_device_extensions;
@@ -44,11 +45,17 @@ struct wrapper_physical_device {
    bool emulate_imageless_framebuffer;
    bool emulate_vulkan13;
    bool raises_push_constant_limit;
+   bool emulate_push_constants;
    bool lower_int64;
    bool fold_sets;
    bool emulate_vertex_divisor;
    bool emulate_zero_divisor;
    bool emulate_depth_clip_enable;
+   bool emulate_maintenance6;
+   bool lower_load_op_none;
+   bool lower_store_op_none;
+   bool keep_subgroup_mask;
+   uint32_t fold_target_sets;
    char *resource_type;
    VkPhysicalDevice dispatch_handle;
    VkPhysicalDeviceProperties2 properties2;
@@ -123,24 +130,48 @@ struct wrapper_device {
    bool device_fault_enabled;
    bool emulate_imageless_framebuffer;
    bool emulate_depth_clip_enable;
+   bool emulate_maintenance6;
+   bool lower_load_op_none;
+   bool lower_store_op_none;
+
+   /* Push constants past the driver limit, see wrapper_push_ubo.c. */
+   bool emulate_push_constants;
+   simple_mtx_t pc_mutex;
+   struct hash_table_u64 *pc_layout_table;
+   struct hash_table_u64 *pc_pipeline_table;
+   VkDescriptorSetLayout pc_set_layout;
+   struct wrapper_pc_chunk **pc_free;    /* upload chunks no command buffer holds */
+   uint32_t pc_free_count;
 
    /* VK_KHR_push_descriptor emulation (for drivers lacking it, e.g. Mali r44).
     * Enabled when the app uses push descriptors and either the base driver
     * lacks the extension or WRAPPER_EMULATE_PUSH_DESCRIPTOR forces it. */
    bool emulate_push_descriptor;
+   bool track_templates;                 /* push_template_table + push_mutex live */
    bool cmdbuf_entry_barrier;
+   bool lower_constant_subgroup_add;
    uint32_t max_push_descriptors;
    simple_mtx_t push_mutex;
    struct hash_table_u64 *push_dsl_table;       /* VkDescriptorSetLayout -> wrapper_push_dsl */
    struct hash_table_u64 *push_pl_table;        /* VkPipelineLayout -> wrapper_push_pl */
    struct hash_table_u64 *push_template_table;  /* VkDescriptorUpdateTemplate -> wrapper_push_template */
 
+   /* Null descriptor stand-ins. Read-only types use null_buffer, null_image
+    * and null_buffer_view; storage types get their own objects, so a write
+    * through a null UAV never shows up in a null read. */
    VkBuffer null_buffer;
    VkDeviceMemory null_buffer_memory;
+   VkBuffer null_sink_buffer;
+   VkDeviceMemory null_sink_memory;
    VkImage null_image;
    VkDeviceMemory null_image_memory;
    VkImageView null_image_view;
+   VkImage null_storage_image;
+   VkDeviceMemory null_storage_memory;
+   VkImageView null_storage_view;
    VkSampler null_sampler;
+   VkBufferView null_buffer_view;
+   VkBufferView null_storage_buffer_view;
 
    /* BC decode/encode and ASTC encode compute shaders, lazily initialized. */
    simple_mtx_t bcn_gpu_mutex;
@@ -330,6 +361,8 @@ struct wrapper_command_buffer {
    struct list_head dynamic_render_objects;
    bool dynamic_rendering_active;
    bool secondary;
+   uint32_t trace_draws;
+   uint8_t null_index_size;              /* index size while a null index buffer is bound */
    struct wrapper_stride_pipeline *stride_pipeline;
    VkPipeline stride_bound;
    uint32_t vertex_strides[32];
@@ -350,6 +383,21 @@ struct wrapper_command_buffer {
    uint32_t vb_valid;
    uint32_t divisor_saved_strides[32];
    uint32_t divisor_saved_valid;
+   /* Push constant emulation: the application's push constants, the layout of
+    * the bound emulated pipeline per bind point (graphics, compute), the last
+    * upload and the upload buffers of this command buffer. pc_owned: set 0
+    * holds the wrapper's buffer, bound with an emulated layout; pc_current:
+    * and it is the last upload. One bit per bind point. */
+   uint8_t pc_data[256];
+   VkPipelineLayout pc_layout[2];
+   bool pc_dirty;
+   uint8_t pc_owned;
+   uint8_t pc_current;
+   VkDescriptorSet pc_set;
+   uint32_t pc_offset;
+   struct wrapper_pc_chunk **pc_chunks;  /* taken from the device, in use */
+   uint32_t pc_chunk_count;
+   uint32_t pc_used;                     /* bytes used in the last chunk */
 };
 
 VK_DEFINE_HANDLE_CASTS(wrapper_command_buffer, vk.base, VkCommandBuffer,
@@ -384,6 +432,9 @@ struct wrapper_push_template {         /* per VkDescriptorUpdateTemplate */
    VkPipelineBindPoint bind_point;
    VkPipelineLayout pipeline_layout;
    uint32_t set;
+   uint32_t entry_count;
+   VkDescriptorUpdateTemplateEntry *entries;
+   size_t data_size;
 };
 
 struct wrapper_image_view {
@@ -444,6 +495,7 @@ void wrapper_diag_append(const char *fmt, ...);
 bool wrapper_core13_wanted(const struct wrapper_physical_device *pdevice,
                            const char *engine_name);
 void wrapper_core13_init_physical_device(struct wrapper_physical_device *pdevice);
+void wrapper_query_descriptor_indexing_limits(struct wrapper_physical_device *pdevice);
 void wrapper_core13_fill_properties(struct wrapper_physical_device *pdevice,
                                     VkPhysicalDeviceProperties2 *props);
 void wrapper_format_properties3_from_legacy(struct wrapper_physical_device *pdevice,
@@ -453,6 +505,27 @@ void *wrapper_core13_lower_device_create(struct wrapper_device *device,
                                          VkDeviceCreateInfo *info,
                                          const char **exts, uint32_t *ext_count);
 void wrapper_core13_free_device_create(void *storage);
+
+extern bool wrapper_trace_rendering;
+void wrapper_trace_init(void);
+void wrapper_trace(const char *fmt, ...) PRINTFLIKE(1, 2);
+void wrapper_trace_pipeline(struct wrapper_device *device, VkPipeline pipeline,
+                            const VkGraphicsPipelineCreateInfo *info);
+/* WRAPPER_TRACE=pipelines: what the driver gets for each geometry or
+ * tessellation pipeline, logged before the driver call. */
+extern bool wrapper_trace_pipelines;
+void wrapper_trace_pipeline_create(struct wrapper_device *device,
+                                   const VkGraphicsPipelineCreateInfo *info, bool variants);
+void wrapper_trace_barrier(VkCommandBuffer cb, VkPipelineStageFlags src_stage,
+                           VkPipelineStageFlags dst_stage, uint32_t memory_count,
+                           uint32_t buffer_count, uint32_t image_count,
+                           const VkImageMemoryBarrier *images);
+void wrapper_trace_barrier2(VkCommandBuffer cb, const VkDependencyInfo *dep);
+void wrapper_trace_rendering_info(struct wrapper_device *device, VkCommandBuffer cb,
+                                  const VkRenderingInfo *info);
+/* WRAPPER_TRACE=rendering: a capped command trace for render target bugs. */
+#define WRAPPER_TRACE(...) \
+   do { if (unlikely(wrapper_trace_rendering)) wrapper_trace(__VA_ARGS__); } while (0)
 
 void wrapper_fold_init(struct wrapper_device *device);
 void wrapper_fold_note_pool(struct wrapper_device *device, const VkDescriptorPoolCreateInfo *info);
@@ -465,6 +538,32 @@ bool wrapper_fold_create_pipeline_layout(struct wrapper_device *device,
                                          VkPipelineLayout *out, VkResult *result);
 void wrapper_fold_destroy_pipeline_layout(struct wrapper_device *device, VkPipelineLayout layout);
 bool wrapper_fold_layout_folded(struct wrapper_device *device, VkPipelineLayout layout);
+void wrapper_push_ubo_init(struct wrapper_device *device);
+void wrapper_push_ubo_finish(struct wrapper_device *device);
+bool wrapper_push_ubo_create_pipeline_layout(struct wrapper_device *device,
+                                             const VkPipelineLayoutCreateInfo *info,
+                                             const VkAllocationCallbacks *alloc,
+                                             VkPipelineLayout *out, VkResult *result);
+void wrapper_push_ubo_destroy_pipeline_layout(struct wrapper_device *device,
+                                              VkPipelineLayout layout);
+bool wrapper_push_ubo_layout(struct wrapper_device *device, VkPipelineLayout layout);
+uint32_t wrapper_layout_set_index(struct wrapper_device *device, VkPipelineLayout layout,
+                                  uint32_t set);
+uint32_t *wrapper_push_ubo_rewrite_spirv(const uint32_t *code, size_t words,
+                                         size_t *out_words);
+void wrapper_push_ubo_note_pipeline(struct wrapper_device *device, VkPipeline pipeline,
+                                    VkPipelineLayout layout);
+void wrapper_push_ubo_forget_pipeline(struct wrapper_device *device, VkPipeline pipeline);
+void wrapper_push_ubo_bind_pipeline(struct wrapper_command_buffer *wcb,
+                                    VkPipelineBindPoint bind_point, VkPipeline pipeline);
+bool wrapper_push_ubo_push(struct wrapper_command_buffer *wcb, VkPipelineLayout layout,
+                           uint32_t offset, uint32_t size, const void *values);
+bool wrapper_push_ubo_bind_sets(struct wrapper_command_buffer *wcb, int bind_point,
+                                VkPipelineLayout layout);
+bool wrapper_push_ubo_flush(struct wrapper_command_buffer *wcb, unsigned bind_point);
+void wrapper_push_ubo_reset(struct wrapper_command_buffer *wcb);
+void wrapper_push_ubo_free(struct wrapper_command_buffer *wcb);
+
 uint32_t wrapper_fold_set_index(struct wrapper_device *device, VkPipelineLayout layout,
                                 uint32_t set);
 uint32_t *wrapper_fold_remap_spirv(struct wrapper_device *device, VkPipelineLayout layout,
@@ -520,5 +619,28 @@ bool wrapper_divisor_draw(struct wrapper_command_buffer *wcb, bool indexed, uint
                           uint32_t first_instance);
 bool wrapper_divisor_begin_indirect(struct wrapper_command_buffer *wcb);
 void wrapper_divisor_end_indirect(struct wrapper_command_buffer *wcb);
+
+/* Per-thread name of the wrapper call in progress, for the WRAPPER_DIAG
+ * crash log. WRAPPER_CALL restores the outer name when the scope ends. */
+void wrapper_crash_handler_install(const void *driver_function);
+const char *wrapper_call_enter(const char *name);
+void wrapper_call_leave(const char **prev);
+void wrapper_call_phase(const char *name);
+void wrapper_call_detail(const char *fmt, ...) PRINTFLIKE(1, 2);
+extern bool wrapper_crash_on;
+static inline const char *
+wrapper_call_enter_if_on(const char *name)
+{
+   return wrapper_crash_on ? wrapper_call_enter(name) : NULL;
+}
+static inline void
+wrapper_call_leave_if_on(const char **prev)
+{
+   if (wrapper_crash_on)
+      wrapper_call_leave(prev);
+}
+#define WRAPPER_CALL(name) \
+   const char *wrapper_outer_call __attribute__((cleanup(wrapper_call_leave_if_on))) = \
+      wrapper_call_enter_if_on(name)
 
 #endif

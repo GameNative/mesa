@@ -142,6 +142,18 @@ wrapper_query_base_properties(struct wrapper_physical_device *pdevice,
                                             (const VkBaseInStructure *)s);
 }
 
+void
+wrapper_query_descriptor_indexing_limits(struct wrapper_physical_device *pdevice)
+{
+   if (pdevice->properties2.properties.apiVersion < VK_API_VERSION_1_2 &&
+       !pdevice->base_supported_extensions.EXT_descriptor_indexing)
+      return;
+   VkPhysicalDeviceDescriptorIndexingProperties s = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES,
+   };
+   wrapper_query_base_properties(pdevice, (VkBaseOutStructure *)&s);
+}
+
 #define QUERY_IF(ext, type, stype)                                         \
    if (ext) {                                                              \
       type s = { .sType = stype };                                         \
@@ -192,10 +204,32 @@ wrapper_core13_init_physical_device(struct wrapper_physical_device *pdevice)
 
    if (!p->maxBufferSize)
       p->maxBufferSize = p->maxMemoryAllocationSize;
-   if (!p->minSubgroupSize)
-      p->minSubgroupSize = p->subgroupSize;
-   if (!p->maxSubgroupSize)
-      p->maxSubgroupSize = p->subgroupSize;
+   /* Without EXT_subgroup_size_control the driver gives only its default
+    * size. Mali and PowerVR run every shader at one size, so that is the
+    * range. Elsewhere the range covers the sizes the hardware can pick:
+    * Adreno 64 or 128, Xclipse (RDNA) 32 or 64, anything else the whole
+    * 4 to 128 that D3D allows, so a client never assumes a size that is
+    * not guaranteed. */
+   if (!e->EXT_subgroup_size_control && p->subgroupSize) {
+      uint32_t min = 4, max = 128;
+      switch (pdevice->driver_properties.driverID) {
+      case VK_DRIVER_ID_ARM_PROPRIETARY:
+      case VK_DRIVER_ID_IMAGINATION_PROPRIETARY:
+         min = max = p->subgroupSize;
+         break;
+      case VK_DRIVER_ID_QUALCOMM_PROPRIETARY:
+         min = 64;
+         break;
+      case VK_DRIVER_ID_SAMSUNG_PROPRIETARY:
+         min = 32;
+         max = 64;
+         break;
+      default:
+         break;
+      }
+      p->minSubgroupSize = MIN2(min, p->subgroupSize);
+      p->maxSubgroupSize = MAX2(max, p->subgroupSize);
+   }
    if (!p->maxTimelineSemaphoreValueDifference)
       p->maxTimelineSemaphoreValueDifference = UINT32_MAX;
 
