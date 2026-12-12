@@ -260,7 +260,7 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
    std::vector<spirv_insn> insns = parse_instructions(code);
 
    unsigned entry_points = 0;
-   bool stage_ok = false;
+   bool stage_ok = false, tcs = false;
    std::map<uint32_t, uint32_t> builtin; /* variable -> BuiltIn */
    std::map<uint32_t, std::pair<uint32_t, uint32_t>> pointers, arrays;
    std::map<uint32_t, uint32_t> constants;
@@ -272,6 +272,7 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
          entry_points++;
          /* TessellationControl, TessellationEvaluation, Geometry */
          stage_ok = w[1] >= 1 && w[1] <= 3;
+         tcs = w[1] == 1;
       }
       if (!first_annotation && (in.opcode == OpCode::OpDecorate || in.opcode == OpMemberDecorate))
          first_annotation = in.offset;
@@ -306,7 +307,9 @@ wrap_PerVertex_builtins(const uint32_t *pCode, size_t *codeSize)
          continue;
       uint32_t sc = w[3];
       auto arr = arrays.find(pointers[w[1]].second);
-      if ((sc != StorageInput && sc != StorageOutput) || arr == arrays.end())
+      /* Only tessellation control outputs are per vertex: a clip distance
+       * output elsewhere is an array of its own. */
+      if ((sc != StorageInput && !(sc == StorageOutput && tcs)) || arr == arrays.end())
          continue;
       if (!constants.count(arr->second.second))
          return NULL;
