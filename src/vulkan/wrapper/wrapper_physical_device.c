@@ -543,6 +543,16 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
             supported_features->dualSrcBlend = true;
             supported_features->multiDrawIndirect = true;
          }
+         /* Heap-indexed reads return zero through vkd3d-proton's descriptor
+          * buffer path on Mali r54; vkd3d's descriptor set path is fine.
+          * DXVK never picks descriptor buffers on this driver. */
+         if (is_vkd3d && pdevice->vk.supported_extensions.EXT_descriptor_buffer &&
+             !debug_get_bool_option("WRAPPER_VKD3D_DESCRIPTOR_BUFFER", false)) {
+            WRAPPER_LOG(info, "Hiding VK_EXT_descriptor_buffer from vkd3d-proton "
+                        "(WRAPPER_VKD3D_DESCRIPTOR_BUFFER=1 exposes it)");
+            pdevice->vk.supported_extensions.EXT_descriptor_buffer = false;
+            supported_features->descriptorBuffer = false;
+         }
          /* Spoof both vertex_attribute_divisor extensions as supported. Mali r51
           * exposes KHR (we forward that); r44 exposes neither, so we advertise
           * it purely to get vkd3d past its requirement check. Advertising BOTH
