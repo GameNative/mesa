@@ -79,19 +79,16 @@ wrapper_fold_init(struct wrapper_device *device)
    device->fold_layout_table = _mesa_hash_table_u64_create(NULL);
    device->fold_pl_table = _mesa_hash_table_u64_create(NULL);
    device->fold_set_table = _mesa_hash_table_u64_create(NULL);
-   /* On Mali r26 descriptors at a set offset of 65536 or more read as zero,
-    * so Mali drivers before r32 keep that cap. Elsewhere the budget is the
-    * driver's own per-stage update-after-bind limit, capped at one D3D12
-    * heap. */
-   uint32_t v = device->physical->properties2.properties.driverVersion;
+   /* On the Vulkan 1.1 Mali drivers (seen on r26 and r36) descriptors at a
+    * set offset of 65536 or more read as zero. Elsewhere the budget is the driver's own per-stage
+    * update-after-bind limit, capped at one D3D12 heap. */
    uint32_t budget = 65536;
-   bool old_mali =
-      device->physical->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
-      VK_VERSION_MAJOR(v) < 32;
-   if (!old_mali && device->physical->vk.properties.maxPerStageUpdateAfterBindResources)
+   if (!device->physical->emulate_vulkan13 &&
+       device->physical->vk.properties.maxPerStageUpdateAfterBindResources)
       budget = MIN2(device->physical->vk.properties.maxPerStageUpdateAfterBindResources,
                     1u << 20);
    device->fold_set_budget = debug_get_num_option("WRAPPER_FOLD_SET_BUDGET", budget);
+   uint32_t v = device->physical->properties2.properties.driverVersion;
    WRAPPER_LOG(info, "Folded descriptor set budget %u descriptors (driver %u.%u.%u)",
                device->fold_set_budget, VK_VERSION_MAJOR(v), VK_VERSION_MINOR(v),
                VK_VERSION_PATCH(v));
