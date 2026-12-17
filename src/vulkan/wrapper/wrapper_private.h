@@ -92,6 +92,7 @@ struct wrapper_buffer {
    int is_mapped;
    VkDeviceMemory memory;
    struct wrapper_command_buffer *wcb;
+   VkExternalMemoryHandleTypeFlags handle_types;
 };
 
 struct wrapper_image {
@@ -101,6 +102,7 @@ struct wrapper_image {
    struct list_head link;
    VkImage dispatch_handle;
    VkImageCreateInfo info;
+   VkExternalMemoryHandleTypeFlags handle_types;
 };
 
 struct wrapper_fence {
@@ -154,5 +156,17 @@ wrapper_device_memory_create(struct wrapper_device *device,
 
 void
 wrapper_device_memory_destroy(struct wrapper_device_memory *mem);
+
+struct wrapper_image *
+get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image);
+
+struct wrapper_image *
+get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image);
+
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer);
+
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer);
 
 #endif

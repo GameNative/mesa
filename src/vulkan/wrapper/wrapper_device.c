@@ -37,23 +37,29 @@ const struct vk_device_extension_table wrapper_filter_extensions =
    .EXT_image_compression_control_swapchain = true,
 };
 
-static struct wrapper_buffer *
-get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
-   struct wrapper_buffer *wb = NULL;
+inline struct wrapper_buffer *
+get_wrapper_buffer_from_handle_locked(struct wrapper_device *device, VkBuffer buffer) {
+   return _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
+}
 
+inline struct wrapper_image *
+get_wrapper_image_from_handle_locked(struct wrapper_device *device, VkImage image) {
+   return _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
+}
+
+struct wrapper_buffer *
+get_wrapper_buffer_from_handle(struct wrapper_device *device, VkBuffer buffer) {
    simple_mtx_lock(&device->resource_mutex);
-   wb = _mesa_hash_table_u64_search(device->buffer_table, (uint64_t) buffer);
+   struct wrapper_buffer *wb = get_wrapper_buffer_from_handle_locked(device, buffer);
    simple_mtx_unlock(&device->resource_mutex);
 
    return wb;
 }
 
-static struct wrapper_image *
+struct wrapper_image *
 get_wrapper_image_from_handle(struct wrapper_device *device, VkImage image) {
-   struct wrapper_image *wi = NULL;
-   
    simple_mtx_lock(&device->resource_mutex);
-   wi = _mesa_hash_table_u64_search(device->image_table, (uint64_t) image);
+   struct wrapper_image *wi = get_wrapper_image_from_handle_locked(device, image);
    simple_mtx_unlock(&device->resource_mutex);
    
    return wi;
@@ -418,6 +424,12 @@ wrapper_CreateBuffer(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult res;
 
+   VkExternalMemoryHandleTypeFlags handle_types = 0;
+
+   const VkExternalMemoryBufferCreateInfo *ext_info = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_BUFFER_CREATE_INFO);
+   if (ext_info)
+      handle_types = ext_info->handleTypes;
+
    res = device->dispatch_table.CreateBuffer(device->dispatch_handle,
       pCreateInfo, pAllocator, pBuffer);
 
@@ -440,6 +452,7 @@ wrapper_CreateBuffer(VkDevice _device,
    wb->device = device;
    wb->size = pCreateInfo->size;
    wb->dispatch_handle = *pBuffer;
+   wb->handle_types = handle_types;
 
    list_add(&wb->link, &device->buffer_list);
    _mesa_hash_table_u64_insert(device->buffer_table, (uint64_t)wb->dispatch_handle, wb);
@@ -520,7 +533,12 @@ wrapper_CreateImage(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult res;
    VkImageCreateInfo create_info = *pCreateInfo;
+   VkExternalMemoryHandleTypeFlags handle_types = 0;
 
+   const VkExternalMemoryImageCreateInfo *ext_info = vk_find_struct_const(pCreateInfo->pNext, EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+   if (ext_info)
+      handle_types = ext_info->handleTypes;
+   
    if (is_emulated_bcn(device->physical, pCreateInfo->format)) {
       create_info.format = get_format_for_bcn(pCreateInfo->format);
       if (create_info.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
@@ -550,6 +568,7 @@ wrapper_CreateImage(VkDevice _device,
    wi->device = device;
    wi->info = *pCreateInfo;
    wi->dispatch_handle = *pImage;
+   wi->handle_types = handle_types;
 
    list_add(&wi->link, &device->image_list);
    _mesa_hash_table_u64_insert(device->image_table, (uint64_t)wi->dispatch_handle, wi);
