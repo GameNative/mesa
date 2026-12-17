@@ -1,5 +1,8 @@
 #include <vector>
 #include <map>
+#include <unordered_map>
+#include <cstring>
+#include <algorithm>
 #include <unordered_set>
 
 #include "spirv_patcher.hpp"
@@ -26,6 +29,7 @@ namespace OpCode {
    static const uint32_t OpSpecConstantFalse = 49;
    static const uint32_t OpSpecConstant = 50;
    static const uint32_t OpSpecConstantComposite = 51;
+   static const uint32_t OpSpecConstantOp = 52;
    static const uint32_t OpDecorate = 71;
 }
 
@@ -83,52 +87,56 @@ remove_ClipDistance_CullDistance(uint32_t *pCode, size_t *codeSize)
    memcpy(pCode, code.data(), *codeSize);
 }
 
-void 
-patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, uint32_t codeSize)
-{
-   std::unordered_set<uint32_t> bool_constants;
-   std::unordered_map<uint32_t, uint32_t> vector_bool_constants;
-   std::unordered_set<uint32_t> spec_constants;
-   uint32_t offset = 5;
+/*
+   Revised pass now try to properly mimick the behavior of this one
+   https://github.com/leegao/SPIRV-Tools/blob/1e8b84d825fbca6c9f8ce5c024429339a5995ade/source/opt/fix_mali_spec_constant_composite_pass.cpp
+*/
 
-   while (offset < codeSize) {
+void
+patch_OpConstantComposite_to_OpSpecConstantComposite(uint32_t *pCode, size_t codeSize)
+{
+   const size_t wordCount = codeSize / sizeof(uint32_t);
+   std::unordered_set<uint32_t> bool_types;
+   std::unordered_map<uint32_t, uint32_t> bool_vec_types;
+   std::unordered_set<uint32_t> spec_ids;
+   size_t offset = 5;
+
+   while (offset < wordCount) {
       uint32_t instruction = pCode[offset];
       uint32_t length = instruction >> 16;
       uint32_t opcode = instruction & 0xffffu;
 
-      if (length == 0 || offset + length > codeSize)
+      if (length == 0 || offset + length > wordCount)
          break;
 
-      if (opcode == OpType::OpTypeBool)
-         bool_constants.insert(pCode[offset + 1]);
+      if (opcode == OpType::OpTypeBool && length >= 2)
+         bool_types.insert(pCode[offset + 1]);
 
-      if (opcode == OpType::OpTypeVector) {
-         uint32_t variable_id = pCode[offset + 1];
-      	 uint32_t component_type = pCode[offset + 2];
-      	 uint32_t component_number = pCode[offset + 3];
-      	 if (bool_constants.count(component_type))
-      	    vector_bool_constants[variable_id] = component_number;
-      }
+      if (opcode == OpType::OpTypeVector && length >= 4 &&
+          bool_types.count(pCode[offset + 2]))
+         bool_vec_types[pCode[offset + 1]] = pCode[offset + 3];
 
-      if (opcode == OpCode::OpSpecConstantTrue || opcode == OpCode::OpSpecConstantFalse || opcode == OpCode::OpSpecConstant) 
-         spec_constants.insert(pCode[offset + 2]);
+      if ((opcode == OpCode::OpSpecConstantTrue ||
+           opcode == OpCode::OpSpecConstantFalse ||
+           opcode == OpCode::OpSpecConstant ||
+           opcode == OpCode::OpSpecConstantOp ||
+           opcode == OpCode::OpSpecConstantComposite) && length >= 3)
+         spec_ids.insert(pCode[offset + 2]);
 
-      if (opcode == OpCode::OpConstantComposite) {
-         uint32_t component_type = pCode[offset + 1];
-         auto it = vector_bool_constants.find(component_type);
-         if (it != vector_bool_constants.end()) {
-         	uint32_t component_number = it->second;
-            uint32_t matches = 0;
-         	for (uint32_t index = 0; index < component_number; index ++) {
-               uint32_t component = pCode[offset + 3 + index];
-         	   if (spec_constants.count(component))
-         	      matches++;   	 
-         	}
-         	if (matches == component_number)
-         	   pCode[offset] = (pCode[offset] & ~0xffffu) | (OpCode::OpSpecConstantComposite & 0xffffu);
+      if (opcode == OpCode::OpConstantComposite && length >= 3) {
+         auto it = bool_vec_types.find(pCode[offset + 1]);
+         if (it != bool_vec_types.end()) {
+            uint32_t n = std::min<uint32_t>(it->second, length - 3);
+            for (uint32_t i = 0; i < n; i++) {
+               if (spec_ids.count(pCode[offset + 3 + i])) { 
+                  pCode[offset] = (length << 16) | OpCode::OpSpecConstantComposite;
+                  spec_ids.insert(pCode[offset + 2]);
+                  break;
+               }
+            }
          }
       }
-         
+
       offset += length;
    }
 }
