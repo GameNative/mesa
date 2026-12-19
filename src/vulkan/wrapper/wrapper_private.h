@@ -108,6 +108,7 @@ struct wrapper_device {
    struct hash_table_u64 *stride_pipeline_table;
    struct hash_table_u64 *shader_code_table;
    bool emulate_dynamic_stride;
+   bool disable_compute_optimization;
    bool emulate_eds;
    bool emulate_eds2;
    bool fold_sets;

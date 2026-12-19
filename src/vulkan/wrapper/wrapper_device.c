@@ -1990,6 +1990,16 @@ if (pdf2 && pdf2->features.f) { \
    if (device->fold_sets)
       wrapper_fold_init(device);
 
+   /* Samsung's compiler asserts in MakeNewCV while building a startup compute pipeline. */
+   const char *app = physical_device->instance->vk.app_info.app_name;
+   if (app && strstr(physical_device->properties2.properties.deviceName, "Xclipse 950")) {
+      const char *base = strrchr(app, '\\');
+      base = base ? base + 1 : app;
+      const char *slash = strrchr(base, '/');
+      device->disable_compute_optimization = !strcmp(slash ? slash + 1 : base, "Geri-Win64-Shipping.exe");
+      if (device->disable_compute_optimization)
+         WRAPPER_LOG(info, "Requesting unoptimized compute pipelines for Geri on Xclipse 950");
+   }
    device->emulate_dynamic_stride = device->emulate_eds ||
       debug_get_bool_option("WRAPPER_EMULATE_DYNAMIC_STRIDE",
       physical_device->driver_properties.driverID == VK_DRIVER_ID_ARM_PROPRIETARY &&
@@ -5195,7 +5205,8 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
    for (uint32_t i = 0; i < createInfoCount; i++)
       fold |= wrapper_layout_remapped(device, pCreateInfos[i].layout);
 
-   if ((!wrapper_lowers_inline_shaders(device) && !fold) || !createInfoCount) {
+   bool lower = wrapper_lowers_inline_shaders(device) || fold;
+   if ((!lower && !device->disable_compute_optimization) || !createInfoCount) {
       wrapper_call_phase("vkCreateComputePipelines (in the driver)");
       return device->dispatch_table.CreateComputePipelines(device->dispatch_handle,
          pipelineCache, createInfoCount, pCreateInfos, pAllocator, pPipelines);
@@ -5218,8 +5229,11 @@ wrapper_create_compute_pipelines(VkDevice _device, VkPipelineCache pipelineCache
    for (uint32_t i = 0; i < createInfoCount && result == VK_SUCCESS; i++) {
       if (wrapper_lowers_maintenance5(device))
          infos[i].flags = wrapper_fold_pipeline_flags2(&infos[i].pNext, infos[i].flags);
-      result = wrapper_lower_inline_shader_stage(device, &infos[i].stage,
-                                                 modules, &module_count);
+      if (device->disable_compute_optimization)
+         infos[i].flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+      if (lower)
+         result = wrapper_lower_inline_shader_stage(device, &infos[i].stage,
+                                                    modules, &module_count);
       if (result == VK_SUCCESS && fold && fold_modules &&
           wrapper_layout_remapped(device, infos[i].layout))
          result = wrapper_fold_remap_stages(device, infos[i].layout, &infos[i].stage, 1,
