@@ -1229,6 +1229,9 @@ _x11_swapchain_result(struct x11_swapchain *chain, VkResult result,
 
    /* If we have a new error, mark it as permanent on the chain and return. */
    if (result < 0) {
+      fprintf(stderr, "GN-X11 error window=%x event=%x line=%d result=%s sent=%llu busy=%u\n",
+              chain->window, chain->event_id, line, vk_Result_to_str(result),
+              (unsigned long long)chain->send_sbc, chain->sent_image_count);
 #ifndef NDEBUG
       fprintf(stderr, "%s:%d: Swapchain status changed to %s\n",
               file, line, vk_Result_to_str(result));
@@ -1345,6 +1348,9 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
             struct x11_image *image = &chain->images[i];
             for (j = 0; j < image->present_queued_count; j++) {
                if (image->pending_completions[j].serial == complete->serial) {
+                  if (complete->serial == 1 || complete->serial % 300 == 0)
+                     fprintf(stderr, "GN-X11 complete event=%x serial=%u mode=%u\n",
+                             chain->event_id, complete->serial, (unsigned)complete->mode);
                   x11_present_complete(chain, image, j);
                }
             }
@@ -1780,8 +1786,10 @@ x11_acquire_next_image(struct wsi_swapchain *anv_chain,
 
    /* If the swapchain is in an error state, don't go any further. */
    VkResult result = x11_swapchain_read_status_atomic(chain);
-   if (result < 0)
+   if (result < 0) {
+      fprintf(stderr, "GN-X11 acquire event=%x result=%s\n", chain->event_id, vk_Result_to_str(result));
       return result;
+   }
 
    if (chain->base.image_info.explicit_sync) {
       result = x11_wait_for_explicit_sync_release_submission(chain, timeout,
@@ -1802,8 +1810,10 @@ x11_acquire_next_image(struct wsi_swapchain *anv_chain,
       result = x11_swapchain_read_status_atomic(chain);
    }
 
-   if (result < 0)
+   if (result < 0) {
+      fprintf(stderr, "GN-X11 acquire event=%x result=%s\n", chain->event_id, vk_Result_to_str(result));
       return result;
+   }
 
    assert(*image_index < chain->base.image_count);
 
@@ -1833,8 +1843,10 @@ x11_queue_present(struct wsi_swapchain *anv_chain,
 
    /* If the swapchain is in an error state, don't go any further. */
    VkResult status = x11_swapchain_read_status_atomic(chain);
-   if (status < 0)
+   if (status < 0) {
+      fprintf(stderr, "GN-X11 present event=%x result=%s\n", chain->event_id, vk_Result_to_str(status));
       return status;
+   }
 
    if (damage && damage->pRectangles && damage->rectangleCount > 0 &&
       damage->rectangleCount <= MAX_DAMAGE_RECTS) {
@@ -1859,7 +1871,10 @@ x11_queue_present(struct wsi_swapchain *anv_chain,
    chain->images[image_index].present_mode = chain->base.present_mode;
 
    wsi_queue_push(&chain->present_queue, image_index);
-   return x11_swapchain_read_status_atomic(chain);
+   status = x11_swapchain_read_status_atomic(chain);
+   if (status < 0)
+      fprintf(stderr, "GN-X11 queued event=%x result=%s\n", chain->event_id, vk_Result_to_str(status));
+   return status;
 }
 
 /**
@@ -2008,6 +2023,8 @@ x11_manage_present_queue(void *state)
                                                  &chain->base.fences[image_index],
                                                  true, UINT64_MAX);
          if (result != VK_SUCCESS) {
+            fprintf(stderr, "GN-X11 WaitForFences event=%x image=%u mode=%d result=%s\n",
+                    chain->event_id, image_index, (int)present_mode, vk_Result_to_str(result));
             result = VK_ERROR_OUT_OF_DATE_KHR;
             break;
          }
@@ -2430,6 +2447,9 @@ x11_swapchain_destroy(struct wsi_swapchain *anv_chain,
    struct x11_swapchain *chain = (struct x11_swapchain *)anv_chain;
 
    mtx_lock(&chain->thread_state_lock);
+   fprintf(stderr, "GN-X11 destroy event=%x status=%d sent=%llu busy=%u\n",
+           chain->event_id, (int)chain->status, (unsigned long long)chain->send_sbc,
+           chain->sent_image_count);
    chain->status = VK_ERROR_OUT_OF_DATE_KHR;
    u_cnd_monotonic_broadcast(&chain->thread_state_cond);
    mtx_unlock(&chain->thread_state_lock);
@@ -2437,7 +2457,9 @@ x11_swapchain_destroy(struct wsi_swapchain *anv_chain,
    /* Push a UINT32_MAX to wake up the manager */
    wsi_queue_push(&chain->present_queue, UINT32_MAX);
    thrd_join(chain->queue_manager, NULL);
+   fprintf(stderr, "GN-X11 queue joined event=%x\n", chain->event_id);
    thrd_join(chain->event_manager, NULL);
+   fprintf(stderr, "GN-X11 events joined event=%x\n", chain->event_id);
 
    if (!chain->base.image_info.explicit_sync)
       wsi_queue_destroy(&chain->acquire_queue);
@@ -2837,6 +2859,9 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    x11_set_string_property(conn, window, "_MESA_DRV_ENGINE_NAME", wsi_device->engine_name);
    x11_set_string_property(conn, window, "_MESA_DRV_GPU_NAME", wsi_device->properties2.properties.deviceName);
 
+   fprintf(stderr, "GN-X11 created window=%x event=%x extent=%ux%u images=%u mode=%d explicit=%d\n",
+           chain->window, chain->event_id, chain->extent.width, chain->extent.height,
+           chain->base.image_count, (int)present_mode, (int)chain->base.image_info.explicit_sync);
    *swapchain_out = &chain->base;
 
    return VK_SUCCESS;
