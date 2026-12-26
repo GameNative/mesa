@@ -1348,7 +1348,8 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
             struct x11_image *image = &chain->images[i];
             for (j = 0; j < image->present_queued_count; j++) {
                if (image->pending_completions[j].serial == complete->serial) {
-                  if (complete->serial == 1 || complete->serial % 300 == 0)
+                  if (complete->serial == 1 || complete->serial == 12 ||
+                      complete->serial % 300 == 0)
                      fprintf(stderr, "GN-X11 complete event=%x serial=%u mode=%u\n",
                              chain->event_id, complete->serial, (unsigned)complete->mode);
                   x11_present_complete(chain, image, j);
@@ -2019,9 +2020,28 @@ x11_manage_present_queue(void *state)
           /* not necessary with explicit sync */
           !chain->base.image_info.explicit_sync) {
          MESA_TRACE_SCOPE("wait fence");
-         result = chain->base.wsi->WaitForFences(chain->base.device, 1,
-                                                 &chain->base.fences[image_index],
-                                                 true, UINT64_MAX);
+         /* The Android driver can return VK_TIMEOUT even for UINT64_MAX.
+          * Keep ownership of this image until its fence signals. Short waits
+          * also let destruction stop the worker between retries. */
+         const int64_t deadline = os_time_get_nano() + 10000000000LL;
+         unsigned timeouts = 0;
+         do {
+            result = chain->base.wsi->WaitForFences(chain->base.device, 1,
+                                                    &chain->base.fences[image_index],
+                                                    true, 100000000ULL);
+            if (result != VK_TIMEOUT)
+               break;
+            if (++timeouts == 1)
+               fprintf(stderr, "GN-X11 fence retry event=%x image=%u\n",
+                       chain->event_id, image_index);
+            if (x11_swapchain_read_status_atomic(chain) < 0)
+               break;
+            /* Avoid spinning if the driver returns immediately. */
+            os_time_sleep(1000);
+         } while (os_time_get_nano() < deadline);
+         if (timeouts)
+            fprintf(stderr, "GN-X11 fence end event=%x image=%u timeouts=%u result=%s\n",
+                    chain->event_id, image_index, timeouts, vk_Result_to_str(result));
          if (result != VK_SUCCESS) {
             fprintf(stderr, "GN-X11 WaitForFences event=%x image=%u mode=%d result=%s\n",
                     chain->event_id, image_index, (int)present_mode, vk_Result_to_str(result));
