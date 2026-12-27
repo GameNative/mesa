@@ -1144,6 +1144,10 @@ struct x11_swapchain {
    struct wsi_queue                             acquire_queue;
    thrd_t                                       queue_manager;
    thrd_t                                       event_manager;
+   thrd_t                                       progress_monitor;
+   bool                                         monitoring;
+   atomic_uint acquire_pending, acquired, queued, pulled, ready, flushed;
+   atomic_uint completed, idle, wait_gpu, wait_x11, wait_timeouts;
 
    /* Used for communicating between event_manager and queue_manager.
     * Lock is also taken when reading and writing status.
@@ -1163,6 +1167,32 @@ struct x11_swapchain {
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(x11_swapchain, base.base, VkSwapchainKHR,
                                VK_OBJECT_TYPE_SWAPCHAIN_KHR)
+
+/* Sample independently of both workers: either can block indefinitely.
+ * Only compare stable samples, since these counters advance independently. */
+static int
+x11_monitor_progress(void *state)
+{
+   struct x11_swapchain *chain = state;
+   u_thread_setname("WSI progress");
+   int64_t next = os_time_get_nano() + 2000000000LL;
+   while (atomic_load(&chain->status) >= 0) {
+      os_time_sleep(50000);
+      if (os_time_get_nano() < next)
+         continue;
+      next = os_time_get_nano() + 2000000000LL;
+      fprintf(stderr, "GN-X11 progress event=%x acquiring=%u acquired=%u queued=%u "
+              "pulled=%u ready=%u flushed=%u complete=%u idle=%u "
+              "wait_gpu=%u wait_x11=%u wait_timeouts=%u\n",
+              chain->event_id, atomic_load(&chain->acquire_pending),
+              atomic_load(&chain->acquired), atomic_load(&chain->queued),
+              atomic_load(&chain->pulled), atomic_load(&chain->ready),
+              atomic_load(&chain->flushed), atomic_load(&chain->completed),
+              atomic_load(&chain->idle), atomic_load(&chain->wait_gpu),
+              atomic_load(&chain->wait_x11), atomic_load(&chain->wait_timeouts));
+   }
+   return 0;
+}
 
 static void x11_present_complete(struct x11_swapchain *swapchain,
                                  struct x11_image *image, uint32_t index)
@@ -1331,6 +1361,7 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
       for (unsigned i = 0; i < chain->base.image_count; i++) {
          if (chain->images[i].pixmap == idle->pixmap) {
             chain->sent_image_count--;
+            atomic_fetch_add(&chain->idle, 1);
             assert(chain->sent_image_count >= 0);
             wsi_queue_push(&chain->acquire_queue, i);
             break;
@@ -1348,6 +1379,7 @@ x11_handle_dri3_present_event(struct x11_swapchain *chain,
             struct x11_image *image = &chain->images[i];
             for (j = 0; j < image->present_queued_count; j++) {
                if (image->pending_completions[j].serial == complete->serial) {
+                  atomic_fetch_add(&chain->completed, 1);
                   if (complete->serial == 1 || complete->serial == 12 ||
                       complete->serial % 300 == 0)
                      fprintf(stderr, "GN-X11 complete event=%x serial=%u mode=%u\n",
@@ -1501,6 +1533,7 @@ x11_present_to_x11_dri3(struct x11_swapchain *chain, uint32_t image_index,
    }
    xcb_discard_reply(chain->conn, cookie.sequence);
    xcb_flush(chain->conn);
+   atomic_fetch_add(&chain->flushed, 1);
    return x11_swapchain_result(chain, VK_SUCCESS);
 }
 #endif
@@ -1796,8 +1829,10 @@ x11_acquire_next_image(struct wsi_swapchain *anv_chain,
       result = x11_wait_for_explicit_sync_release_submission(chain, timeout,
                                                              image_index);
    } else {
+      atomic_fetch_add(&chain->acquire_pending, 1);
       result = wsi_queue_pull(&chain->acquire_queue,
                               image_index, timeout);
+      atomic_fetch_sub(&chain->acquire_pending, 1);
    }
 
    if (result == VK_TIMEOUT)
@@ -1822,6 +1857,7 @@ x11_acquire_next_image(struct wsi_swapchain *anv_chain,
       return result;
       
    xcb_sync_await_fence(chain->conn, 1, &chain->images[*image_index].sync_fence);
+   atomic_fetch_add(&chain->acquired, 1);
 
    return result;
 }
@@ -1872,6 +1908,7 @@ x11_queue_present(struct wsi_swapchain *anv_chain,
    chain->images[image_index].present_mode = chain->base.present_mode;
 
    wsi_queue_push(&chain->present_queue, image_index);
+   atomic_fetch_add(&chain->queued, 1);
    status = x11_swapchain_read_status_atomic(chain);
    if (status < 0)
       fprintf(stderr, "GN-X11 queued event=%x result=%s\n", chain->event_id, vk_Result_to_str(status));
@@ -2014,6 +2051,7 @@ x11_manage_present_queue(void *state)
          break;
 
       VkPresentModeKHR present_mode = chain->images[image_index].present_mode;
+      atomic_fetch_add(&chain->pulled, 1);
 
       if (x11_needs_wait_for_fences(chain->base.wsi, wsi_conn,
                                     present_mode) &&
@@ -2050,6 +2088,7 @@ x11_manage_present_queue(void *state)
          }
       }
 
+      atomic_fetch_add(&chain->ready, 1);
       mtx_lock(&chain->thread_state_lock);
 
       /* In IMMEDIATE and MAILBOX modes, there is a risk that we have exhausted the presentation queue,
@@ -2476,6 +2515,8 @@ x11_swapchain_destroy(struct wsi_swapchain *anv_chain,
 
    /* Push a UINT32_MAX to wake up the manager */
    wsi_queue_push(&chain->present_queue, UINT32_MAX);
+   if (chain->monitoring)
+      thrd_join(chain->progress_monitor, NULL);
    thrd_join(chain->queue_manager, NULL);
    fprintf(stderr, "GN-X11 queue joined event=%x\n", chain->event_id);
    thrd_join(chain->event_manager, NULL);
@@ -2519,11 +2560,16 @@ static VkResult x11_wait_for_present(struct wsi_swapchain *wsi_chain,
 
    /* Need to observe that the swapchain semaphore has been unsignalled,
     * as this is guaranteed when a present is complete. */
+   atomic_fetch_add(&chain->wait_gpu, 1);
    VkResult result = wsi_swapchain_wait_for_present_semaphore(
          &chain->base, waitValue, timeout);
+   atomic_fetch_sub(&chain->wait_gpu, 1);
+   if (result == VK_TIMEOUT)
+      atomic_fetch_add(&chain->wait_timeouts, 1);
    if (result != VK_SUCCESS)
       return result;
 
+   atomic_fetch_add(&chain->wait_x11, 1);
    timespec_from_nsec(&abs_timespec, abs_timeout);
 
    mtx_lock(&chain->present_progress_mutex);
@@ -2543,6 +2589,9 @@ static VkResult x11_wait_for_present(struct wsi_swapchain *wsi_chain,
    if (result == VK_SUCCESS && chain->present_progress_error)
       result = chain->present_progress_error;
    mtx_unlock(&chain->present_progress_mutex);
+   atomic_fetch_sub(&chain->wait_x11, 1);
+   if (result == VK_TIMEOUT)
+      atomic_fetch_add(&chain->wait_timeouts, 1);
    return result;
 }
 
@@ -2865,6 +2914,17 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
          wsi_queue_push(&chain->acquire_queue, i);
    }
 
+   atomic_init(&chain->acquire_pending, 0);
+   atomic_init(&chain->acquired, 0);
+   atomic_init(&chain->queued, 0);
+   atomic_init(&chain->pulled, 0);
+   atomic_init(&chain->ready, 0);
+   atomic_init(&chain->flushed, 0);
+   atomic_init(&chain->completed, 0);
+   atomic_init(&chain->idle, 0);
+   atomic_init(&chain->wait_gpu, 0);
+   atomic_init(&chain->wait_x11, 0);
+   atomic_init(&chain->wait_timeouts, 0);
    ret = thrd_create(&chain->queue_manager,
                      x11_manage_present_queue, chain);
    if (ret != thrd_success)
@@ -2882,6 +2942,8 @@ x11_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    fprintf(stderr, "GN-X11 created window=%x event=%x extent=%ux%u images=%u mode=%d explicit=%d\n",
            chain->window, chain->event_id, chain->extent.width, chain->extent.height,
            chain->base.image_count, (int)present_mode, (int)chain->base.image_info.explicit_sync);
+   chain->monitoring = !chain->base.image_info.explicit_sync &&
+      thrd_create(&chain->progress_monitor, x11_monitor_progress, chain) == thrd_success;
    *swapchain_out = &chain->base;
 
    return VK_SUCCESS;
