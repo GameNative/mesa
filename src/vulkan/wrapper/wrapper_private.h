@@ -91,6 +91,7 @@ enum { BCN_NONE, BCN_QUEUED, BCN_BUILDING, BCN_BUILT, BCN_TESTED, BCN_FAILED };
 
 struct wrapper_device {
    struct vk_device vk;
+   struct queue_watch *watch;
 
    VkDevice dispatch_handle;
    simple_mtx_t resource_mutex;
