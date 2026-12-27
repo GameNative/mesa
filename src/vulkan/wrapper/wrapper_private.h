@@ -55,6 +55,7 @@ struct wrapper_physical_device {
    bool lower_load_op_none;
    bool lower_store_op_none;
    bool keep_subgroup_mask;
+   uint32_t planar_no_extended_usage;    /* 2-plane formats, see wrapper_planar.c */
    uint32_t fold_target_sets;
    char *resource_type;
    VkPhysicalDevice dispatch_handle;
@@ -289,6 +290,9 @@ struct wrapper_image {
    VkImageLayout bcn_layout;              /* last layout recorded while it has some */
    struct wrapper_command_buffer *bcn_touch; /* last command buffer that moved it */
    uint32_t bcn_owner;                    /* queue family owning it after a transfer, + 1 */
+   VkImage chroma;                        /* second plane, see wrapper_planar.c */
+   VkDeviceSize chroma_offset;
+   VkMemoryRequirements planar_reqs;
 };
 
 struct wrapper_image *
@@ -526,6 +530,32 @@ void wrapper_trace_rendering_info(struct wrapper_device *device, VkCommandBuffer
 /* WRAPPER_TRACE=rendering: a capped command trace for render target bugs. */
 #define WRAPPER_TRACE(...) \
    do { if (unlikely(wrapper_trace_rendering)) wrapper_trace(__VA_ARGS__); } while (0)
+
+void wrapper_planar_probe(struct wrapper_physical_device *pdevice);
+bool wrapper_planar_wants(const struct wrapper_physical_device *pdevice, VkFormat format,
+                          VkImageCreateFlags flags);
+VkResult wrapper_planar_format_properties(struct wrapper_physical_device *pdevice,
+                                          const VkPhysicalDeviceImageFormatInfo2 *info,
+                                          VkImageFormatProperties2 *props);
+bool wrapper_planar_is_native(struct wrapper_physical_device *pdevice,
+                              const VkImageCreateInfo *info);
+VkResult wrapper_planar_create(struct wrapper_device *device, const VkImageCreateInfo *info,
+                               const VkAllocationCallbacks *alloc, VkImage planes[2],
+                               VkDeviceSize *chroma_offset, VkMemoryRequirements *reqs);
+struct wrapper_image *wrapper_planar_image(struct wrapper_device *device, VkImage image);
+VkImage wrapper_planar_select(const struct wrapper_image *wi, VkImageAspectFlags *aspect);
+VkImageMemoryBarrier *wrapper_planar_barriers(struct wrapper_device *device,
+                                              const VkImageMemoryBarrier *in, uint32_t *count);
+VkImageMemoryBarrier2 *wrapper_planar_barriers2(struct wrapper_device *device,
+                                                const VkImageMemoryBarrier2 *in,
+                                                uint32_t *count);
+void wrapper_planar_copy_image(struct wrapper_command_buffer *wcb, VkImage src,
+                               VkImageLayout src_layout, VkImage dst, VkImageLayout dst_layout,
+                               const VkImageCopy *region);
+void wrapper_planar_copy_buffer(struct wrapper_command_buffer *wcb,
+                                const struct wrapper_image *wi, VkImageLayout layout,
+                                VkBuffer buffer, const VkBufferImageCopy *region, bool to_image);
+extern int wrapper_planar_images;
 
 void wrapper_fold_init(struct wrapper_device *device);
 void wrapper_fold_note_pool(struct wrapper_device *device, const VkDescriptorPoolCreateInfo *info);

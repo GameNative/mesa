@@ -739,6 +739,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       pdevice->emulate_bcn = wrapper_emulate_bcn;
       if (wrapper_emulate_bcn == 3)
          wrapper_probe_native_bcn(pdevice);
+      wrapper_planar_probe(pdevice);
 
       if (wrapper_dmaheap_cached == -1)
          wrapper_dmaheap_cached = getenv("WRAPPER_DMAHEAP_CACHED") && atoi(getenv("WRAPPER_DMAHEAP_CACHED"));
@@ -1280,6 +1281,23 @@ wrapper_GetPhysicalDeviceImageFormatProperties(VkPhysicalDevice physicalDevice,
       break;
    }
   
+   if (wrapper_planar_wants(pdevice, format, flags)) {
+      const VkPhysicalDeviceImageFormatInfo2 info = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+         .format = format,
+         .type = type,
+         .tiling = tiling,
+         .usage = usage,
+         .flags = flags,
+      };
+      VkImageFormatProperties2 props = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      };
+      VkResult result = wrapper_planar_format_properties(pdevice, &info, &props);
+      *pImageFormatProperties = props.imageFormatProperties;
+      return result;
+   }
+
    return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties(pdevice->dispatch_handle, 
       format, type, tiling, usage, flags, pImageFormatProperties);  
 }	                                           
@@ -1363,6 +1381,9 @@ wrapper_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       break;
    }
   
+   if (wrapper_planar_wants(pdevice, pImageFormatInfo->format, pImageFormatInfo->flags))
+      return wrapper_planar_format_properties(pdevice, pImageFormatInfo, pImageFormatProperties);
+
    return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(pdevice->dispatch_handle,
       pImageFormatInfo, pImageFormatProperties);
 }

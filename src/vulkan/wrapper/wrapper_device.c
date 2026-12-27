@@ -2492,11 +2492,86 @@ wrapper_strip_bind_memory_status(uint32_t count, const void *infos, size_t strid
    return copy;
 }
 
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements(VkDevice _device, VkImage image,
+                                   VkMemoryRequirements *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkGetImageMemoryRequirements");
+   struct wrapper_image *split = wrapper_planar_image(device, image);
+   if (split)
+      *pMemoryRequirements = split->planar_reqs;
+   else
+      device->dispatch_table.GetImageMemoryRequirements(device->dispatch_handle, image,
+                                                        pMemoryRequirements);
+}
+
+static void
+wrapper_planar_fill_requirements(const VkMemoryRequirements *reqs, VkMemoryRequirements2 *out)
+{
+   out->memoryRequirements = *reqs;
+   VkMemoryDedicatedRequirements *dedicated =
+      vk_find_struct(out->pNext, MEMORY_DEDICATED_REQUIREMENTS);
+   if (dedicated) {
+      dedicated->prefersDedicatedAllocation = VK_FALSE;
+      dedicated->requiresDedicatedAllocation = VK_FALSE;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetImageMemoryRequirements2(VkDevice _device,
+                                    const VkImageMemoryRequirementsInfo2 *pInfo,
+                                    VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkGetImageMemoryRequirements2");
+   struct wrapper_image *split = wrapper_planar_image(device, pInfo->image);
+   if (split)
+      wrapper_planar_fill_requirements(&split->planar_reqs, pMemoryRequirements);
+   else
+      device->dispatch_table.GetImageMemoryRequirements2(device->dispatch_handle, pInfo,
+                                                         pMemoryRequirements);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_BindImageMemory(VkDevice _device, VkImage image, VkDeviceMemory memory,
+                        VkDeviceSize memoryOffset)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkBindImageMemory");
+   struct wrapper_image *split = wrapper_planar_image(device, image);
+   VkResult result = device->dispatch_table.BindImageMemory(device->dispatch_handle, image,
+                                                            memory, memoryOffset);
+   if (split && result == VK_SUCCESS)
+      result = device->dispatch_table.BindImageMemory(device->dispatch_handle, split->chroma,
+                                                      memory, memoryOffset + split->chroma_offset);
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_BindImageMemory2(VkDevice _device, uint32_t bindInfoCount,
                          const VkBindImageMemoryInfo *pBindInfos)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   bool split = false;
+   for (uint32_t i = 0; i < bindInfoCount && !split; i++)
+      split = wrapper_planar_image(device, pBindInfos[i].image) != NULL;
+   if (split && bindInfoCount > 1) {
+      VkResult result = VK_SUCCESS;
+      for (uint32_t i = 0; i < bindInfoCount; i++) {
+         VkResult one = wrapper_BindImageMemory2(_device, 1, &pBindInfos[i]);
+         if (result == VK_SUCCESS)
+            result = one;
+      }
+      return result;
+   }
+   if (split) {
+      VkResult result = wrapper_BindImageMemory(_device, pBindInfos->image, pBindInfos->memory,
+                                                pBindInfos->memoryOffset);
+      wrapper_fill_bind_memory_status(1, pBindInfos, sizeof(*pBindInfos), result);
+      return result;
+   }
+
    void *stripped = device->emulate_maintenance6
       ? wrapper_strip_bind_memory_status(bindInfoCount, pBindInfos, sizeof(*pBindInfos))
       : NULL;
@@ -2569,6 +2644,10 @@ wrapper_image_destroy(struct wrapper_device *device,
 
    _mesa_hash_table_u64_remove(device->image_table, (uint64_t)wi->dispatch_handle);
    list_del(&wi->link);
+   if (wi->chroma) {
+      device->dispatch_table.DestroyImage(device->dispatch_handle, wi->chroma, pAllocator);
+      __atomic_sub_fetch(&wrapper_planar_images, 1, __ATOMIC_RELAXED);
+   }
    if (wi->mip_drop)
       __atomic_sub_fetch(&wrapper_capped_images, 1, __ATOMIC_RELAXED);
 
@@ -2742,8 +2821,20 @@ wrapper_CreateImage(VkDevice _device,
       }
    }
 
-   res = device->dispatch_table.CreateImage(device->dispatch_handle,
-      &create_info, pAllocator, pImage);
+   VkImage planes[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+   VkDeviceSize chroma_offset = 0;
+   VkMemoryRequirements planar_reqs = { 0 };
+   bool lowered = wrapper_planar_wants(device->physical, create_info.format, create_info.flags);
+   if (lowered && !wrapper_planar_is_native(device->physical, &create_info)) {
+      res = wrapper_planar_create(device, &create_info, pAllocator, planes, &chroma_offset,
+                                  &planar_reqs);
+      *pImage = planes[0];
+   } else {
+      if (lowered)
+         create_info.flags &= ~VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      res = device->dispatch_table.CreateImage(device->dispatch_handle,
+         &create_info, pAllocator, pImage);
+   }
 
    if (view_formats.formats != view_formats.inline_formats)
       free(view_formats.formats);
@@ -2771,6 +2862,12 @@ wrapper_CreateImage(VkDevice _device,
    wi->is_wsi_image = is_wsi_image;
    wi->handle_types = handle_types;
    wi->mip_drop = mip_drop;
+   if (planes[1]) {
+      wi->chroma = planes[1];
+      wi->chroma_offset = chroma_offset;
+      wi->planar_reqs = planar_reqs;
+      __atomic_add_fetch(&wrapper_planar_images, 1, __ATOMIC_RELAXED);
+   }
 
    list_add(&wi->link, &device->image_list);
    _mesa_hash_table_u64_insert(device->image_table, (uint64_t)wi->dispatch_handle, wi);
@@ -2812,6 +2909,25 @@ wrapper_device_image_memory_requirements(struct wrapper_device *device,
          ci.extent.height = MAX2(1, ci.extent.height >> mip_drop);
          ci.mipLevels -= mip_drop;
       }
+      info.pCreateInfo = &ci;
+   }
+
+   if (pInfo->pCreateInfo && wrapper_planar_wants(device->physical, pInfo->pCreateInfo->format,
+                                                  pInfo->pCreateInfo->flags)) {
+      if (!wrapper_planar_is_native(device->physical, pInfo->pCreateInfo)) {
+         VkImage planes[2];
+         VkDeviceSize chroma_offset;
+         VkMemoryRequirements reqs = { 0 };
+         if (wrapper_planar_create(device, pInfo->pCreateInfo, NULL, planes, &chroma_offset,
+                                   &reqs) == VK_SUCCESS) {
+            device->dispatch_table.DestroyImage(device->dispatch_handle, planes[0], NULL);
+            device->dispatch_table.DestroyImage(device->dispatch_handle, planes[1], NULL);
+         }
+         wrapper_planar_fill_requirements(&reqs, pMemoryRequirements);
+         return;
+      }
+      ci = *pInfo->pCreateInfo;
+      ci.flags &= ~VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
       info.pCreateInfo = &ci;
    }
 
@@ -2919,6 +3035,16 @@ wrapper_CreateImageView(VkDevice _device,
    if (mip_drop && !bcn_cap_range(mip_drop, &create_info.subresourceRange)) {
       create_info.subresourceRange.baseMipLevel = 0;
       create_info.subresourceRange.levelCount = 1;
+   }
+
+   struct wrapper_image *split = wrapper_planar_image(device, pCreateInfo->image);
+   if (split) {
+      if (pCreateInfo->format == split->info.format) {
+         WRAPPER_LOG(error, "No view of all planes of a split image, format %d",
+                     pCreateInfo->format);
+         return VK_ERROR_UNKNOWN;
+      }
+      create_info.image = wrapper_planar_select(split, &create_info.subresourceRange.aspectMask);
    }
 
    result = device->dispatch_table.CreateImageView(device->dispatch_handle,
@@ -3319,6 +3445,15 @@ wrapper_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage image,
       pSubresource = &capped_sub;
    }
 
+   struct wrapper_image *split = wrapper_planar_image(device, image);
+   VkDeviceSize plane_offset = 0;
+   if (split) {
+      capped_sub = *pSubresource;
+      image = wrapper_planar_select(split, &capped_sub.imageSubresource.aspectMask);
+      plane_offset = image == split->chroma ? split->chroma_offset : 0;
+      pSubresource = &capped_sub;
+   }
+
    if (device->dispatch_table.GetImageSubresourceLayout2)
       device->dispatch_table.GetImageSubresourceLayout2(device->dispatch_handle, image, pSubresource, pLayout);
    else if (device->dispatch_table.GetImageSubresourceLayout2KHR)
@@ -3328,6 +3463,7 @@ wrapper_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage image,
    else
       device->dispatch_table.GetImageSubresourceLayout(device->dispatch_handle, image,
          &pSubresource->imageSubresource, &pLayout->subresourceLayout);
+   pLayout->subresourceLayout.offset += plane_offset;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3335,6 +3471,24 @@ wrapper_GetDeviceImageSubresourceLayoutKHR(VkDevice _device,
                                            const VkDeviceImageSubresourceInfo *pInfo,
                                            VkSubresourceLayout2 *pLayout) {
    VK_FROM_HANDLE(wrapper_device, device, _device);
+   const VkImageCreateInfo *ci = pInfo->pCreateInfo;
+
+   if (wrapper_planar_wants(device->physical, ci->format, ci->flags)) {
+      VkDeviceImageSubresourceInfo info = *pInfo;
+      VkImageCreateInfo lowered = *ci;
+      if (wrapper_planar_is_native(device->physical, ci)) {
+         lowered.flags &= ~VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+         info.pCreateInfo = &lowered;
+         wrapper_GetDeviceImageSubresourceLayoutKHR(_device, &info, pLayout);
+         return;
+      }
+      VkImage image;
+      if (wrapper_CreateImage(_device, ci, NULL, &image) == VK_SUCCESS) {
+         wrapper_GetImageSubresourceLayout2KHR(_device, image, pInfo->pSubresource, pLayout);
+         wrapper_DestroyImage(_device, image, NULL);
+      }
+      return;
+   }
 
    if (device->dispatch_table.GetDeviceImageSubresourceLayout) {
       device->dispatch_table.GetDeviceImageSubresourceLayout(device->dispatch_handle, pInfo, pLayout);
@@ -4468,6 +4622,15 @@ wrapper_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    VkImageMemoryBarrier2 stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageMemoryBarrier2 *capped = NULL;
    VkDependencyInfo capped_dep;
+   VkDependencyInfo split_dep;
+   VkImageMemoryBarrier2 *split = wrapper_planar_barriers2(wcb->device,
+      pDependencyInfo->pImageMemoryBarriers, &count);
+   if (split) {
+      split_dep = *pDependencyInfo;
+      split_dep.imageMemoryBarrierCount = count;
+      split_dep.pImageMemoryBarriers = split;
+      pDependencyInfo = &split_dep;
+   }
 
    if (count && __atomic_load_n(&wrapper_capped_images, __ATOMIC_RELAXED) &&
        (capped = wrapper_cap_alloc(stack, sizeof(*capped), count))) {
@@ -4481,6 +4644,7 @@ wrapper_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    wrapper_pipeline_barrier2(wcb, pDependencyInfo);
    wrapper_bcn_hq_barriers2(wcb, pDependencyInfo);
    wrapper_cap_free(capped, stack);
+   free(split);
 }
 
 #define WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS 8
@@ -7187,6 +7351,12 @@ wrapper_CmdCopyBufferToImage(VkCommandBuffer commandBuffer,
          pRegions[0].imageSubresource.mipLevel, pRegions[0].bufferRowLength,
          regionCount);
 
+   if (wi && wi->chroma) {
+      for (uint32_t i = 0; i < regionCount; i++)
+         wrapper_planar_copy_buffer(wcb, wi, dstLayout, srcBuffer, &pRegions[i], true);
+      return;
+   }
+
    if (!wi || !wb || !is_emulated_bcn(device->physical, format)) {
       device->dispatch_table.CmdCopyBufferToImage(wcb->dispatch_handle,
          srcBuffer, dstImage, dstLayout, regionCount, pRegions);
@@ -7214,6 +7384,23 @@ wrapper_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
          pInfo->pRegions[0].imageExtent.width, pInfo->pRegions[0].imageExtent.height,
          pInfo->pRegions[0].imageSubresource.mipLevel,
          pInfo->pRegions[0].bufferRowLength, pInfo->regionCount);
+
+   if (wi && wi->chroma) {
+      for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+         const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
+         const VkBufferImageCopy region = {
+            .bufferOffset = r->bufferOffset,
+            .bufferRowLength = r->bufferRowLength,
+            .bufferImageHeight = r->bufferImageHeight,
+            .imageSubresource = r->imageSubresource,
+            .imageOffset = r->imageOffset,
+            .imageExtent = r->imageExtent,
+         };
+         wrapper_planar_copy_buffer(wcb, wi, pInfo->dstImageLayout, pInfo->srcBuffer, &region,
+                                    true);
+      }
+      return;
+   }
 
    if (!wi || !wb || !is_emulated_bcn(device->physical, format)) {
       device->dispatch_table.CmdCopyBufferToImage2(wcb->dispatch_handle, pInfo);
@@ -7353,6 +7540,10 @@ wrapper_CmdPipelineBarrier(VkCommandBuffer commandBuffer,
    struct wrapper_device *device = wcb->device;
    VkImageMemoryBarrier stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageMemoryBarrier *capped = NULL;
+   VkImageMemoryBarrier *split = wrapper_planar_barriers(device, pImageMemoryBarriers,
+                                                         &imageMemoryBarrierCount);
+   if (split)
+      pImageMemoryBarriers = split;
 
    if (imageMemoryBarrierCount &&
        __atomic_load_n(&wrapper_capped_images, __ATOMIC_RELAXED) &&
@@ -7368,6 +7559,7 @@ wrapper_CmdPipelineBarrier(VkCommandBuffer commandBuffer,
       pImageMemoryBarriers);
    wrapper_bcn_hq_barriers(wcb, imageMemoryBarrierCount, pImageMemoryBarriers);
    wrapper_cap_free(capped, stack);
+   free(split);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -7385,6 +7577,10 @@ wrapper_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
    struct wrapper_device *device = wcb->device;
    VkImageMemoryBarrier stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageMemoryBarrier *capped = NULL;
+   VkImageMemoryBarrier *split = wrapper_planar_barriers(device, pImageMemoryBarriers,
+                                                         &imageMemoryBarrierCount);
+   if (split)
+      pImageMemoryBarriers = split;
 
    if (imageMemoryBarrierCount &&
        __atomic_load_n(&wrapper_capped_images, __ATOMIC_RELAXED) &&
@@ -7400,6 +7596,48 @@ wrapper_CmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount,
       pImageMemoryBarriers);
    wrapper_bcn_hq_barriers(wcb, imageMemoryBarrierCount, pImageMemoryBarriers);
    wrapper_cap_free(capped, stack);
+   free(split);
+}
+
+/* The dependency infos with split images' barriers doubled, or NULL. */
+static VkDependencyInfo *
+wrapper_planar_dependencies(struct wrapper_device *device, uint32_t count,
+                            const VkDependencyInfo *in)
+{
+   if (!__atomic_load_n(&wrapper_planar_images, __ATOMIC_RELAXED))
+      return NULL;
+   VkDependencyInfo *out = malloc(MAX2(count, 1) * sizeof(*out));
+   for (uint32_t i = 0; out && i < count; i++) {
+      out[i] = in[i];
+      VkImageMemoryBarrier2 *split = wrapper_planar_barriers2(device,
+         in[i].pImageMemoryBarriers, &out[i].imageMemoryBarrierCount);
+      if (split)
+         out[i].pImageMemoryBarriers = split;
+   }
+   return out;
+}
+
+static void
+wrapper_planar_dependencies_free(uint32_t count, const VkDependencyInfo *in,
+                                 VkDependencyInfo *split)
+{
+   for (uint32_t i = 0; split && i < count; i++)
+      if (split[i].pImageMemoryBarriers != in[i].pImageMemoryBarriers)
+         free((void *)split[i].pImageMemoryBarriers);
+   free(split);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event,
+                     const VkDependencyInfo *pDependencyInfo)
+{
+   VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   WRAPPER_CALL("vkCmdSetEvent2");
+   struct wrapper_device *device = wcb->device;
+   VkDependencyInfo *split = wrapper_planar_dependencies(device, 1, pDependencyInfo);
+   device->dispatch_table.CmdSetEvent2(wcb->dispatch_handle, event,
+                                       split ? split : pDependencyInfo);
+   wrapper_planar_dependencies_free(1, pDependencyInfo, split);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -7411,6 +7649,10 @@ wrapper_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
    struct wrapper_device *device = wcb->device;
    VkDependencyInfo *deps = NULL;
    VkImageMemoryBarrier2 *capped = NULL;
+   const VkDependencyInfo *app_infos = pDependencyInfos;
+   VkDependencyInfo *split = wrapper_planar_dependencies(device, eventCount, app_infos);
+   if (split)
+      pDependencyInfos = split;
 
    if (eventCount && __atomic_load_n(&wrapper_capped_images, __ATOMIC_RELAXED)) {
       uint32_t total = 0;
@@ -7438,6 +7680,7 @@ wrapper_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       wrapper_bcn_hq_barriers2(wcb, &pDependencyInfos[i]);
    free(deps);
    free(capped);
+   wrapper_planar_dependencies_free(eventCount, app_infos, split);
 }
 
 /* Regions of a copy with an emulated BC image on either side that the BCn
@@ -7484,6 +7727,13 @@ wrapper_CmdCopyImage(VkCommandBuffer commandBuffer,
    uint32_t dst_drop = wrapper_image_mip_drop(device, dstImage);
    VkImageCopy stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageCopy *capped = NULL;
+
+   if (wrapper_planar_image(device, srcImage) || wrapper_planar_image(device, dstImage)) {
+      for (uint32_t i = 0; i < regionCount; i++)
+         wrapper_planar_copy_image(wcb, srcImage, srcImageLayout, dstImage, dstImageLayout,
+                                   &pRegions[i]);
+      return;
+   }
 
    if ((src_drop || dst_drop) &&
        (capped = wrapper_cap_alloc(stack, sizeof(*capped), regionCount))) {
@@ -7540,6 +7790,24 @@ wrapper_CmdCopyImage2(VkCommandBuffer commandBuffer,
    VkCopyImageInfo2 capped_info;
    VkImageCopy2 stack[WRAPPER_CAP_STACK_ENTRIES];
    VkImageCopy2 *capped = NULL;
+
+   if (wrapper_planar_image(device, pCopyImageInfo->srcImage) ||
+       wrapper_planar_image(device, pCopyImageInfo->dstImage)) {
+      for (uint32_t i = 0; i < count; i++) {
+         const VkImageCopy2 *r = &pCopyImageInfo->pRegions[i];
+         const VkImageCopy region = {
+            .srcSubresource = r->srcSubresource,
+            .srcOffset = r->srcOffset,
+            .dstSubresource = r->dstSubresource,
+            .dstOffset = r->dstOffset,
+            .extent = r->extent,
+         };
+         wrapper_planar_copy_image(wcb, pCopyImageInfo->srcImage, pCopyImageInfo->srcImageLayout,
+                                   pCopyImageInfo->dstImage, pCopyImageInfo->dstImageLayout,
+                                   &region);
+      }
+      return;
+   }
 
    if ((src_drop || dst_drop) &&
        (capped = wrapper_cap_alloc(stack, sizeof(*capped), count))) {
@@ -7664,6 +7932,13 @@ wrapper_CmdCopyImageToBuffer(VkCommandBuffer commandBuffer, VkImage srcImage,
    uint32_t mip_drop = wrapper_image_mip_drop(device, srcImage);
    VkBufferImageCopy stack[WRAPPER_CAP_STACK_ENTRIES];
    VkBufferImageCopy *capped = NULL;
+   struct wrapper_image *split = wrapper_planar_image(device, srcImage);
+
+   if (split) {
+      for (uint32_t i = 0; i < regionCount; i++)
+         wrapper_planar_copy_buffer(wcb, split, srcImageLayout, dstBuffer, &pRegions[i], false);
+      return;
+   }
 
    if (!mip_drop && device->physical->emulate_bcn > 1) {
       struct wrapper_image *wi = get_wrapper_image_from_handle(device, srcImage);
@@ -7700,6 +7975,24 @@ wrapper_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
    VkCopyImageToBufferInfo2 capped_info;
    VkBufferImageCopy2 stack[WRAPPER_CAP_STACK_ENTRIES];
    VkBufferImageCopy2 *capped = NULL;
+   struct wrapper_image *split = wrapper_planar_image(device, pInfo->srcImage);
+
+   if (split) {
+      for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+         const VkBufferImageCopy2 *r = &pInfo->pRegions[i];
+         const VkBufferImageCopy region = {
+            .bufferOffset = r->bufferOffset,
+            .bufferRowLength = r->bufferRowLength,
+            .bufferImageHeight = r->bufferImageHeight,
+            .imageSubresource = r->imageSubresource,
+            .imageOffset = r->imageOffset,
+            .imageExtent = r->imageExtent,
+         };
+         wrapper_planar_copy_buffer(wcb, split, pInfo->srcImageLayout, pInfo->dstBuffer,
+                                    &region, false);
+      }
+      return;
+   }
 
    if (!mip_drop && device->physical->emulate_bcn > 1 && pInfo->regionCount) {
       struct wrapper_image *wi = get_wrapper_image_from_handle(device, pInfo->srcImage);
@@ -7752,6 +8045,17 @@ wrapper_GetImageSubresourceLayout(VkDevice _device, VkImage image,
       if (!wrapper_cap_level(mip_drop, &capped_sub.mipLevel))
          capped_sub.mipLevel = 0;
       pSubresource = &capped_sub;
+   }
+
+   struct wrapper_image *split = wrapper_planar_image(device, image);
+   if (split) {
+      capped_sub = *pSubresource;
+      VkImage plane = wrapper_planar_select(split, &capped_sub.aspectMask);
+      device->dispatch_table.GetImageSubresourceLayout(device->dispatch_handle, plane,
+                                                       &capped_sub, pLayout);
+      if (plane == split->chroma)
+         pLayout->offset += split->chroma_offset;
+      return;
    }
 
    device->dispatch_table.GetImageSubresourceLayout(device->dispatch_handle,

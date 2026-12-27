@@ -132,6 +132,7 @@ wrapper_files = files(
   'wrapper_bcn_cache.c',
   'wrapper_log.c',
   'wrapper_physical_device.c',
+  'wrapper_planar.c',
 )
 
 wrapper_deps = [

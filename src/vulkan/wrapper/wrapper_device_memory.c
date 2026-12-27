@@ -526,6 +526,16 @@ wrapper_AllocateMemory(VkDevice _device,
       pAllocateInfo = &coherent_allocate_info;
    }
 
+   const VkMemoryDedicatedAllocateInfo *split_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   VkMemoryAllocateInfo split_allocate_info;
+   if (split_info && wrapper_planar_image(device, split_info->image)) {
+      split_allocate_info = *pAllocateInfo;
+      unlink_memory_alloc_info_pnext(&split_allocate_info,
+                                     VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO);
+      pAllocateInfo = &split_allocate_info;
+   }
+
    VkMemoryPropertyFlags property_flags =
       device->physical->memory_properties.memoryTypes[
          pAllocateInfo->memoryTypeIndex].propertyFlags;
