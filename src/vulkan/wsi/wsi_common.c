@@ -161,11 +161,16 @@ wsi_device_init(struct wsi_device *wsi,
    GetPhysicalDeviceQueueFamilyProperties(pdevice, &wsi->queue_family_count, NULL);
 
    assert(wsi->queue_family_count <= 64);
+   const char *forced_blit = getenv("WRAPPER_BLIT");
+   /* Format conversion via CmdBlitImage requires a graphics queue. */
+   const bool graphics_only = forced_blit && atoi(forced_blit);
    VkQueueFamilyProperties queue_properties[64];
    GetPhysicalDeviceQueueFamilyProperties(pdevice, &wsi->queue_family_count, queue_properties);
 
    for (unsigned i = 0; i < wsi->queue_family_count; i++) {
       VkFlags req_flags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+      if (graphics_only)
+         req_flags = VK_QUEUE_GRAPHICS_BIT;
       if (queue_properties[i].queueFlags & req_flags)
          wsi->queue_supports_blit |= BITFIELD64_BIT(i);
    }
@@ -221,6 +226,7 @@ wsi_device_init(struct wsi_device *wsi,
    WSI_GET_CB(BindImageMemory);
    WSI_GET_CB(BeginCommandBuffer);
    WSI_GET_CB(CmdPipelineBarrier);
+   WSI_GET_CB(CmdBlitImage);
    WSI_GET_CB(CmdCopyImage);
    WSI_GET_CB(CmdCopyImageToBuffer);
    WSI_GET_CB(CreateBuffer);
@@ -2098,7 +2104,7 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
             .pNext = NULL,
             .srcAccessMask = 0,
             .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-            .oldLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -2120,7 +2126,7 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
                               0,
                               0, NULL,
                               0, NULL,
-                              1, img_mem_barriers);
+                              img_mem_barrier_count, img_mem_barriers);
 
       if (chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
          struct VkBufferImageCopy buffer_image_copy = {
@@ -2161,12 +2167,25 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
             .extent = info->create.extent,
          };
 
-         wsi->CmdCopyImage(image->blit.cmd_buffers[i],
-                           image->image,
-                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                           image->blit.image,
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           1, &image_copy);
+         if (info->convert_ahb_format) {
+            const VkOffset3D end = { (int32_t)image_copy.extent.width,
+                                     (int32_t)image_copy.extent.height, 1 };
+            const VkImageBlit region = {
+               .srcSubresource = image_copy.srcSubresource,
+               .srcOffsets = { {0, 0, 0}, end },
+               .dstSubresource = image_copy.dstSubresource,
+               .dstOffsets = { {0, 0, 0}, end },
+            };
+            wsi->CmdBlitImage(image->blit.cmd_buffers[i], image->image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              image->blit.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              1, &region, VK_FILTER_NEAREST);
+         } else {
+            wsi->CmdCopyImage(image->blit.cmd_buffers[i], image->image,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              image->blit.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              1, &image_copy);
+         }
       }
 
       img_mem_barriers[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
