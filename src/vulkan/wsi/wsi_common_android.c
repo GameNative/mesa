@@ -1,3 +1,4 @@
+#include <stdio.h>
 #include "wsi_common.h"
 #include "wsi_common_private.h"
 #include "vk_log.h"
@@ -326,6 +327,25 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
       .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
       .handleTypes = handle_types,
    };
+   VkImageTiling dst_tiling = VK_IMAGE_TILING_LINEAR;
+   fprintf(stderr, "[WRAPPER_DIAG] AHB %ux%u src=%d dst=%d mode=%s\n",
+           info->create.extent.width, info->create.extent.height,
+           info->create.format, ahardware_buffer_format_props.format,
+           info->convert_ahb_format ? "convert" : "copy");
+   if (info->convert_ahb_format) {
+      VkFormatProperties src, dst;
+      wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, info->create.format, &src);
+      wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, ahardware_buffer_format_props.format, &dst);
+      if (!(dst.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
+          (dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT))
+         dst_tiling = VK_IMAGE_TILING_OPTIMAL;
+      if (!(src.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+          !((dst.linearTilingFeatures | dst.optimalTilingFeatures) & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+         fprintf(stderr, "[WRAPPER_DIAG] unsupported AHB blit features src=%x dst=%x\n",
+                 src.optimalTilingFeatures, dst.linearTilingFeatures);
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      }
+   }
    const VkImageCreateInfo image_info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .pNext = &external_memory_info,
@@ -336,7 +356,7 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
-      .tiling = VK_IMAGE_TILING_LINEAR,
+      .tiling = dst_tiling,
       .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
       .queueFamilyIndexCount =
@@ -505,6 +525,23 @@ wsi_configure_android_image(
    }
 
    if (blit) {
+      /* Keep raw X11 byte order for 8-bit images. Wider or packed
+       * pixels need numeric conversion into the RGBA8 hardware buffer. */
+      const char *forced = getenv("WRAPPER_BLIT");
+      if (forced && atoi(forced)) {
+         switch (info->create.format) {
+         case VK_FORMAT_R16G16B16A16_SFLOAT:
+         case VK_FORMAT_R16G16B16A16_UNORM:
+         case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+         case VK_FORMAT_R5G6B5_UNORM_PACK16:
+         case VK_FORMAT_B5G6R5_UNORM_PACK16:
+            info->convert_ahb_format = true;
+            break;
+         default:
+            break;
+         }
+      }
       wsi_configure_image_blit_image(chain, info);
       info->create_mem = wsi_create_ahardware_buffer_blit_context;
    } else {
