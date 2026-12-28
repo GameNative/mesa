@@ -23,6 +23,97 @@
 #include "vk_util.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
+#include "util/os_time.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <inttypes.h>
+
+/* Keep copies only. The observer never calls Vulkan or touches guest memory. */
+struct queue_event {
+   uint64_t seq, object, wait, target, signal, value;
+   const char *name;
+   uint32_t batches, commands, waits, signals;
+   VkResult result;
+   bool pending;
+};
+
+struct queue_watch {
+   pthread_mutex_t lock;
+   pthread_t thread;
+   bool stop;
+   uint64_t seq;
+   int64_t last_submit;
+   struct queue_event events[48];
+};
+
+static void *
+watch_queue(void *data)
+{
+   struct queue_watch *w = data;
+   struct queue_event snapshot[48];
+   int64_t reported = 0;
+   for (;;) {
+      usleep(250000);
+      pthread_mutex_lock(&w->lock);
+      if (w->stop) {
+         pthread_mutex_unlock(&w->lock);
+         return NULL;
+      }
+      int64_t idle = (os_time_get_nano() - w->last_submit) / 1000000;
+      if (!w->last_submit || reported == w->last_submit || idle < 2000) {
+         pthread_mutex_unlock(&w->lock);
+         continue;
+      }
+      reported = w->last_submit;
+      memcpy(snapshot, w->events, sizeof(snapshot));
+      pthread_mutex_unlock(&w->lock);
+      fprintf(stderr, "GN-queue: no Submit2 entry for %" PRId64 " ms\n", idle);
+      for (unsigned i = 0; i < ARRAY_SIZE(snapshot); i++) {
+         const struct queue_event *e = &snapshot[i];
+         if (e->seq)
+            fprintf(stderr, "GN-queue: #%" PRIu64 " %s obj=%" PRIx64
+                    " batches=%u cb=%u waits=%u first=%" PRIx64 "/%" PRIu64
+                    " signals=%u first=%" PRIx64 "/%" PRIu64 " %s result=%d\n",
+                    e->seq, e->name, e->object, e->batches, e->commands,
+                    e->waits, e->wait, e->target, e->signals, e->signal,
+                    e->value, e->pending ? "pending" : "returned", (int)e->result);
+      }
+   }
+}
+
+static struct queue_event *
+watch_begin(struct queue_watch *w, struct queue_event event)
+{
+   if (!w)
+      return NULL;
+   pthread_mutex_lock(&w->lock);
+   struct queue_event *slot = NULL;
+   for (unsigned i = 0; i < ARRAY_SIZE(w->events); i++) {
+      struct queue_event *e = &w->events[i];
+      if (!e->pending && (!slot || e->seq < slot->seq))
+         slot = e;
+   }
+   if (event.batches)
+      w->last_submit = os_time_get_nano();
+   if (slot) {
+      event.seq = ++w->seq;
+      event.pending = true;
+      *slot = event;
+   }
+   pthread_mutex_unlock(&w->lock);
+   return slot;
+}
+
+static void
+watch_end(struct queue_watch *w, struct queue_event *e, VkResult result)
+{
+   if (!e)
+      return;
+   pthread_mutex_lock(&w->lock);
+   e->pending = false;
+   e->result = result;
+   pthread_mutex_unlock(&w->lock);
+}
 
 const struct vk_device_extension_table wrapper_device_extensions =
 {
@@ -2281,6 +2372,18 @@ if (pdf2 && pdf2->features.f) { \
    if (bc6h_hdr && !used_fallback_create)
       WRAPPER_LOG(info, "BCn policy: BC6H stored as ASTC 4x4 HDR");
    wrapper_emit_diag(physical_device, pCreateInfo, VK_SUCCESS);
+
+   struct queue_watch *watch = calloc(1, sizeof(*watch));
+   if (watch && !pthread_mutex_init(&watch->lock, NULL)) {
+      if (!pthread_create(&watch->thread, NULL, watch_queue, watch)) {
+         device->watch = watch;
+         fprintf(stderr, "GN-queue: Submit2 and wait monitor active\n");
+      } else {
+         pthread_mutex_destroy(&watch->lock);
+      }
+   }
+   if (!device->watch)
+      free(watch);
 
    *pDevice = wrapper_device_to_handle(device);
 
@@ -6205,6 +6308,24 @@ wrapper_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    WRAPPER_CALL("vkQueueSubmit2");
    if (queue->device->query_reset_queue && vk_device_is_lost(&queue->device->vk))
       return VK_ERROR_DEVICE_LOST;
+   struct queue_event event = {
+      .name = "Submit2", .object = (uintptr_t)_queue, .batches = submitCount,
+   };
+   for (uint32_t i = 0; i < submitCount; i++) {
+      const VkSubmitInfo2 *s = &pSubmits[i];
+      if (!event.waits && s->waitSemaphoreInfoCount) {
+         event.wait = (uint64_t)s->pWaitSemaphoreInfos[0].semaphore;
+         event.target = s->pWaitSemaphoreInfos[0].value;
+      }
+      if (!event.signals && s->signalSemaphoreInfoCount) {
+         event.signal = (uint64_t)s->pSignalSemaphoreInfos[0].semaphore;
+         event.value = s->pSignalSemaphoreInfos[0].value;
+      }
+      event.commands += s->commandBufferInfoCount;
+      event.waits += s->waitSemaphoreInfoCount;
+      event.signals += s->signalSemaphoreInfoCount;
+   }
+   struct queue_event *entry = watch_begin(queue->device->watch, event);
    const bool serialise = wrapper_query_reset_owns_queue(queue);
    VkSubmitInfo2 wrapper_submits[submitCount];
    VkCommandBufferSubmitInfo *command_buffers;
@@ -6385,6 +6506,7 @@ legacy_submit_cleanup:
       free(timeline);
       free(protected);
    }
+   watch_end(queue->device->watch, entry, result);
    if (serialise)
       simple_mtx_unlock(&queue->device->query_reset_mutex);
 
@@ -6456,6 +6578,23 @@ wrapper_CreateFence(VkDevice _device,
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_WaitSemaphores(VkDevice _device, const VkSemaphoreWaitInfo *info,
+                       uint64_t timeout)
+{
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   WRAPPER_CALL("vkWaitSemaphores");
+   struct queue_event *entry = watch_begin(device->watch, (struct queue_event){
+      .name = "WaitSemaphores", .waits = info->semaphoreCount,
+      .wait = info->semaphoreCount ? (uint64_t)info->pSemaphores[0] : 0,
+      .target = info->semaphoreCount ? info->pValues[0] : 0,
+   });
+   VkResult result = device->dispatch_table.WaitSemaphores(
+      device->dispatch_handle, info, timeout);
+   watch_end(device->watch, entry, result);
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_WaitForFences(VkDevice _device,
 					  uint32_t fenceCount,
 					  const VkFence *pFences,
@@ -6465,8 +6604,13 @@ wrapper_WaitForFences(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    VkResult res;
 
+   struct queue_event *entry = watch_begin(device->watch, (struct queue_event){
+      .name = "WaitForFences", .waits = fenceCount,
+      .object = fenceCount ? (uint64_t)pFences[0] : 0,
+   });
    res = device->dispatch_table.WaitForFences(device->dispatch_handle,
      fenceCount, pFences, waitAll, timeout);
+   watch_end(device->watch, entry, res);
 
    return res;
 }
@@ -8116,6 +8260,15 @@ wrapper_DestroyDevice(VkDevice _device, const VkAllocationCallbacks* pAllocator)
 {
    VK_FROM_HANDLE(wrapper_device, device, _device);
    WRAPPER_CALL("vkDestroyDevice");
+   if (device->watch) {
+      pthread_mutex_lock(&device->watch->lock);
+      device->watch->stop = true;
+      pthread_mutex_unlock(&device->watch->lock);
+      pthread_join(device->watch->thread, NULL);
+      pthread_mutex_destroy(&device->watch->lock);
+      free(device->watch);
+      device->watch = NULL;
+   }
 
    wrapper_query_reset_finish(device);
 
