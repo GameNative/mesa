@@ -152,6 +152,8 @@ struct wsi_image {
       VkBuffer buffer;
       VkImage image;
       VkDeviceMemory memory;
+      VkImage bgra;
+      VkDeviceMemory bgra_memory;
       VkCommandBuffer *cmd_buffers;
    } blit;
    /* Whether or not the image has been acquired

@@ -328,10 +328,6 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
       .handleTypes = handle_types,
    };
    VkImageTiling dst_tiling = VK_IMAGE_TILING_LINEAR;
-   fprintf(stderr, "[WRAPPER_DIAG] AHB %ux%u src=%d dst=%d mode=%s\n",
-           info->create.extent.width, info->create.extent.height,
-           info->create.format, ahardware_buffer_format_props.format,
-           info->convert_ahb_format ? "convert" : "copy");
    if (info->convert_ahb_format) {
       VkFormatProperties src, dst;
       wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, info->create.format, &src);
@@ -407,6 +403,50 @@ wsi_create_ahardware_buffer_blit_context(const struct wsi_swapchain *chain,
    }
 
    VkMemoryRequirements reqs;
+   /* X11 reads BGRA bytes even though the imported AHB declares RGBA.
+    * Expand packed pixels to BGRA first, then copy the bytes unchanged. */
+   if (info->convert_ahb_format &&
+       info->create.format == VK_FORMAT_A4R4G4B4_UNORM_PACK16 &&
+       image_info.format == VK_FORMAT_R8G8B8A8_UNORM) {
+      VkFormatProperties props;
+      wsi->GetPhysicalDeviceFormatProperties(wsi->pdevice, VK_FORMAT_B8G8R8A8_UNORM, &props);
+      const VkFormatFeatureFlags needed = VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+      if ((props.optimalTilingFeatures & needed) == needed) {
+         VkImageCreateInfo tmp = image_info;
+         tmp.pNext = NULL;
+         tmp.format = VK_FORMAT_B8G8R8A8_UNORM;
+         tmp.tiling = VK_IMAGE_TILING_OPTIMAL;
+         tmp.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+         result = wsi->CreateImage(chain->device, &tmp, &chain->alloc, &image->blit.bgra);
+         if (result != VK_SUCCESS)
+            return result;
+         wsi->GetImageMemoryRequirements(chain->device, image->blit.bgra, &reqs);
+         const VkMemoryDedicatedAllocateInfo dedicated = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+            .image = image->blit.bgra,
+         };
+         const VkMemoryAllocateInfo alloc = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &dedicated,
+            .allocationSize = reqs.size,
+            .memoryTypeIndex = wsi_select_device_memory_type(wsi, reqs.memoryTypeBits),
+         };
+         result = wsi->AllocateMemory(chain->device, &alloc, &chain->alloc,
+                                      &image->blit.bgra_memory);
+         if (result != VK_SUCCESS)
+            return result;
+         result = wsi->BindImageMemory(chain->device, image->blit.bgra,
+                                       image->blit.bgra_memory, 0);
+         if (result != VK_SUCCESS)
+            return result;
+      }
+   }
+   fprintf(stderr, "[WRAPPER_DIAG] AHB %ux%u src=%d dst=%d mode=%s\n",
+           info->create.extent.width, info->create.extent.height,
+           info->create.format, image_info.format,
+           image->blit.bgra ? "bgra-copy" : info->convert_ahb_format ? "convert" : "copy");
+
    wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
 
    const VkMemoryDedicatedAllocateInfo memory_dedicated_info = {

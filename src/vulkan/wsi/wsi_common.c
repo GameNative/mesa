@@ -917,6 +917,8 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
    wsi->DestroyImage(chain->device, image->image, &chain->alloc);
    wsi->DestroyImage(chain->device, image->blit.image, &chain->alloc);
    wsi->FreeMemory(chain->device, image->blit.memory, &chain->alloc);
+   wsi->DestroyImage(chain->device, image->blit.bgra, &chain->alloc);
+   wsi->FreeMemory(chain->device, image->blit.bgra_memory, &chain->alloc);
    wsi->DestroyBuffer(chain->device, image->blit.buffer, &chain->alloc);
 }
 
@@ -2080,7 +2082,7 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
       };
       wsi->BeginCommandBuffer(image->blit.cmd_buffers[i], &begin_info);
 
-      VkImageMemoryBarrier img_mem_barriers[] = {
+      VkImageMemoryBarrier img_mem_barriers[3] = {
          {
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = NULL,
@@ -2120,13 +2122,17 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
       };
       uint32_t img_mem_barrier_count =
          chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT ? 1 : 2;
+      if (image->blit.bgra) {
+         img_mem_barriers[2] = img_mem_barriers[1];
+         img_mem_barriers[2].image = image->blit.bgra;
+      }
       wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
                               VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               VK_PIPELINE_STAGE_TRANSFER_BIT,
                               0,
                               0, NULL,
                               0, NULL,
-                              img_mem_barrier_count, img_mem_barriers);
+                              image->blit.bgra ? 3 : img_mem_barrier_count, img_mem_barriers);
 
       if (chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT) {
          struct VkBufferImageCopy buffer_image_copy = {
@@ -2178,8 +2184,24 @@ wsi_finish_create_blit_context(const struct wsi_swapchain *chain,
             };
             wsi->CmdBlitImage(image->blit.cmd_buffers[i], image->image,
                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              image->blit.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              image->blit.bgra ? image->blit.bgra : image->blit.image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                               1, &region, VK_FILTER_NEAREST);
+            if (image->blit.bgra) {
+               VkImageMemoryBarrier barrier = img_mem_barriers[2];
+               barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+               barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+               barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+               barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+               wsi->CmdPipelineBarrier(image->blit.cmd_buffers[i],
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                       0, 0, NULL, 0, NULL, 1, &barrier);
+               wsi->CmdCopyImage(image->blit.cmd_buffers[i], image->blit.bgra,
+                                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 image->blit.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 1, &image_copy);
+            }
          } else {
             wsi->CmdCopyImage(image->blit.cmd_buffers[i], image->image,
                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
