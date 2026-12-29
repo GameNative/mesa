@@ -84,6 +84,7 @@ typedef uint32_t (*wsi_memory_type_select_cb)(const struct wsi_device *wsi,
 
 struct wsi_image_info {
    VkImageCreateInfo create;
+   bool convert_ahb_format;
    struct wsi_image_create_info wsi;
    VkExternalMemoryImageCreateInfo ext_mem;
    VkImageFormatListCreateInfo format_list;
@@ -151,6 +152,8 @@ struct wsi_image {
       VkBuffer buffer;
       VkImage image;
       VkDeviceMemory memory;
+      VkImage bgra;
+      VkDeviceMemory bgra_memory;
       VkCommandBuffer *cmd_buffers;
    } blit;
    /* Whether or not the image has been acquired
