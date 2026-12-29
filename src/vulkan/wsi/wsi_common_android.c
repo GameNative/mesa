@@ -536,6 +536,7 @@ wsi_configure_android_image(
          case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
          case VK_FORMAT_R5G6B5_UNORM_PACK16:
          case VK_FORMAT_B5G6R5_UNORM_PACK16:
+         case VK_FORMAT_A4R4G4B4_UNORM_PACK16:
             info->convert_ahb_format = true;
             break;
          default:
