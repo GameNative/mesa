@@ -546,9 +546,30 @@ wrapper_CreateImage(VkDevice _device,
       patch_image_create_info((VkBaseInStructure *)&create_info, &create_info.format);
    }
 
+   VkBaseInStructure *opaque_prev = NULL;
+   VkBaseInStructure *opaque_info = NULL;
+   for (VkBaseInStructure *s = (VkBaseInStructure *)create_info.pNext; s;
+        opaque_prev = s, s = (VkBaseInStructure *)s->pNext) {
+      if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
+          ((VkExternalMemoryImageCreateInfo *)s)->handleTypes ==
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+         opaque_info = s;
+         break;
+      }
+   }
+   if (opaque_info) {
+      if (opaque_prev)
+         opaque_prev->pNext = opaque_info->pNext;
+      else
+         create_info.pNext = opaque_info->pNext;
+   }
+
    res = device->dispatch_table.CreateImage(device->dispatch_handle,
       &create_info, pAllocator, pImage);
-   
+
+   if (opaque_info && opaque_prev)
+      opaque_prev->pNext = opaque_info;
+
    if (res != VK_SUCCESS) {
       WRAPPER_LOG(error, "Failed to create image, res %d", res);
       return res;
