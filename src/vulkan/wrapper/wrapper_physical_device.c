@@ -221,6 +221,7 @@ VkResult enumerate_physical_device(struct vk_instance *_instance)
       }
       
       pdevice->vk.wsi_device = &pdevice->wsi_device;
+      pdevice->wsi_device.supports_modifiers = true;
 
       pdevice->driver_properties = (VkPhysicalDeviceDriverProperties) {
          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES,
@@ -698,9 +699,38 @@ wrapper_GetPhysicalDeviceImageFormatProperties2(VkPhysicalDevice physicalDevice,
       break;
    }
   
-   return pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(pdevice->dispatch_handle, 
+   VkResult result = pdevice->dispatch_table.GetPhysicalDeviceImageFormatProperties2(pdevice->dispatch_handle,
       pImageFormatInfo, pImageFormatProperties);
-}                                                
+
+   if (result == VK_SUCCESS) {
+      const VkPhysicalDeviceExternalImageFormatInfo *external_info =
+         vk_find_struct_const(pImageFormatInfo->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+      VkExternalImageFormatProperties *external_props =
+         vk_find_struct(pImageFormatProperties->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+
+      if (external_info && external_props &&
+          (external_info->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT))
+         external_props->externalMemoryProperties.externalMemoryFeatures |=
+            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+   }
+
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+wrapper_GetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice,
+                                                  const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
+                                                  VkExternalBufferProperties* pExternalBufferProperties)
+{
+   VK_FROM_HANDLE(wrapper_physical_device, pdevice, physicalDevice);
+
+   pdevice->dispatch_table.GetPhysicalDeviceExternalBufferProperties(pdevice->dispatch_handle,
+      pExternalBufferInfo, pExternalBufferProperties);
+
+   if (pExternalBufferInfo->handleType & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+      pExternalBufferProperties->externalMemoryProperties.externalMemoryFeatures |=
+         VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT;
+}
 
 VKAPI_ATTR void VKAPI_CALL
 wrapper_GetPhysicalDeviceFormatProperties(VkPhysicalDevice physicalDevice,

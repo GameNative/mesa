@@ -260,12 +260,13 @@ wrapper_allocate_memory_dmaheap(struct wrapper_device *device,
                                 const VkMemoryAllocateInfo* pAllocateInfo,
                                 const VkAllocationCallbacks* pAllocator,
                                 VkDeviceMemory* pMemory,
+                                VkDeviceSize dmabuf_size,
                                 int *out_fd) {
    VkImportMemoryFdInfoKHR import_fd_info;
    VkMemoryAllocateInfo allocate_info;
    VkResult result;
 
-   *out_fd = wrapper_dmabuf_alloc(device, pAllocateInfo->allocationSize);
+   *out_fd = wrapper_dmabuf_alloc(device, dmabuf_size);
    if (*out_fd < 0)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
@@ -497,6 +498,186 @@ wrapper_device_memory_from_handle(struct wrapper_device *device,
    return mem;
 }
 
+static VkDeviceSize
+wrapper_dmabuf_export_size(struct wrapper_device *device,
+                           const VkMemoryDedicatedAllocateInfo *dedicated_info,
+                           VkDeviceSize size) {
+   const VkImageSubresource subresource = {
+      .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+   };
+   VkSubresourceLayout layout;
+   struct wrapper_image *wi;
+
+   if (!dedicated_info || dedicated_info->image == VK_NULL_HANDLE)
+      return size;
+
+   wi = get_wrapper_image_from_handle(device, dedicated_info->image);
+   if (!wi || wi->info.tiling != VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
+      return size;
+
+   device->dispatch_table.GetImageSubresourceLayout(device->dispatch_handle,
+      dedicated_info->image, &subresource, &layout);
+
+   return MAX2(size, align64(layout.offset +
+      layout.rowPitch * wi->info.extent.height, getpagesize()));
+}
+
+static VkBaseInStructure *
+wrapper_find_export_info_parent(VkMemoryAllocateInfo *allocate_info) {
+   for (VkBaseInStructure *s = (VkBaseInStructure *)allocate_info; s->pNext;
+        s = (VkBaseInStructure *)s->pNext) {
+      if (s->pNext->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO)
+         return s;
+   }
+   return NULL;
+}
+
+static bool
+wrapper_driver_exports_dmabuf(struct wrapper_device *device,
+                              VkDeviceMemory memory) {
+   const VkMemoryGetFdInfoKHR get_fd_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
+      .memory = memory,
+      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   int fd = -1;
+
+   if (device->dispatch_table.GetMemoryFdKHR(device->dispatch_handle,
+          &get_fd_info, &fd) != VK_SUCCESS || fd < 0)
+      return false;
+
+   close(fd);
+   return true;
+}
+
+static VkResult
+wrapper_allocate_memory_dmabuf_export(struct wrapper_device *device,
+                                      const VkMemoryAllocateInfo* pAllocateInfo,
+                                      const VkAllocationCallbacks* pAllocator,
+                                      VkDeviceMemory* pMemory) {
+   const VkMemoryDedicatedAllocateInfo *dedicated_info =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   VkMemoryAllocateInfo allocate_info = *pAllocateInfo;
+   VkBaseInStructure *parent, *export_info = NULL;
+   VkDeviceMemory driver_memory = VK_NULL_HANDLE;
+   struct wrapper_device_memory *mem;
+   VkResult driver_result, result;
+
+   driver_result = device->dispatch_table.AllocateMemory(device->dispatch_handle,
+      pAllocateInfo, pAllocator, &driver_memory);
+   if (driver_result == VK_SUCCESS &&
+       wrapper_driver_exports_dmabuf(device, driver_memory)) {
+      *pMemory = driver_memory;
+      return VK_SUCCESS;
+   }
+
+   const VkDeviceSize dmabuf_size = wrapper_dmabuf_export_size(device,
+      dedicated_info, pAllocateInfo->allocationSize);
+
+   parent = wrapper_find_export_info_parent(&allocate_info);
+   if (parent) {
+      export_info = (VkBaseInStructure *)parent->pNext;
+      parent->pNext = export_info->pNext;
+   }
+
+   simple_mtx_lock(&device->resource_mutex);
+
+   result = wrapper_device_memory_create(device, pAllocator, &mem);
+   if (result == VK_SUCCESS) {
+      result = wrapper_allocate_memory_dmaheap(device,
+         &allocate_info, pAllocator, &mem->dispatch_handle, dmabuf_size,
+         &mem->fd);
+      if (result != VK_SUCCESS)
+         wrapper_device_memory_destroy(mem);
+      else
+         *pMemory = mem->dispatch_handle;
+   }
+
+   simple_mtx_unlock(&device->resource_mutex);
+
+   if (parent)
+      parent->pNext = export_info;
+
+   if (driver_result != VK_SUCCESS)
+      return result;
+
+   if (result == VK_SUCCESS) {
+      device->dispatch_table.FreeMemory(device->dispatch_handle,
+         driver_memory, pAllocator);
+      return VK_SUCCESS;
+   }
+
+   *pMemory = driver_memory;
+   return VK_SUCCESS;
+}
+
+static VkResult
+wrapper_allocate_memory_dmabuf_import(struct wrapper_device *device,
+                                      const VkMemoryAllocateInfo* pAllocateInfo,
+                                      const VkAllocationCallbacks* pAllocator,
+                                      VkDeviceMemory* pMemory) {
+   VkMemoryAllocateInfo allocate_info = *pAllocateInfo;
+   VkBaseInStructure *parent, *export_info = NULL;
+   VkDeviceMemory memory;
+   struct wrapper_device_memory *mem;
+   const VkImportMemoryFdInfoKHR *import_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   VkResult result;
+   int fd;
+
+   parent = wrapper_find_export_info_parent(&allocate_info);
+   if (parent) {
+      export_info = (VkBaseInStructure *)parent->pNext;
+      parent->pNext = export_info->pNext;
+   }
+
+   fd = os_dupfd_cloexec(import_info->fd);
+   result = device->dispatch_table.AllocateMemory(device->dispatch_handle,
+      &allocate_info, pAllocator, &memory);
+
+   if (parent)
+      parent->pNext = export_info;
+
+   if (result == VK_SUCCESS) {
+      *pMemory = memory;
+      simple_mtx_lock(&device->resource_mutex);
+      if (wrapper_device_memory_create(device, pAllocator, &mem) == VK_SUCCESS) {
+         mem->dispatch_handle = memory;
+         mem->fd = fd;
+         fd = -1;
+      }
+      simple_mtx_unlock(&device->resource_mutex);
+   }
+
+   if (fd >= 0)
+      close(fd);
+
+   return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+wrapper_GetMemoryFdKHR(VkDevice _device,
+                       const VkMemoryGetFdInfoKHR* pGetFdInfo,
+                       int* pFd) {
+   VK_FROM_HANDLE(wrapper_device, device, _device);
+   struct wrapper_device_memory *mem;
+   VkResult result;
+
+   mem = wrapper_device_memory_from_handle(device, pGetFdInfo->memory);
+   if (mem && mem->fd != -1 &&
+       pGetFdInfo->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+      *pFd = os_dupfd_cloexec(mem->fd);
+      return *pFd < 0 ? VK_ERROR_TOO_MANY_OBJECTS : VK_SUCCESS;
+   }
+
+   *pFd = -1;
+   result = device->dispatch_table.GetMemoryFdKHR(device->dispatch_handle,
+                                                  pGetFdInfo, pFd);
+   if (result == VK_SUCCESS && *pFd < 0)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   return result;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 wrapper_AllocateMemory(VkDevice _device,
                        const VkMemoryAllocateInfo* pAllocateInfo,
@@ -505,6 +686,20 @@ wrapper_AllocateMemory(VkDevice _device,
    VK_FROM_HANDLE(wrapper_device, device, _device);
    struct wrapper_device_memory *mem;
    VkResult result;
+   const VkExportMemoryAllocateInfo *export_info =
+      vk_find_struct_const(pAllocateInfo->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+   const VkImportMemoryFdInfoKHR *import_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+
+   if (export_info && export_info->handleTypes ==
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+      if (import_info && import_info->handleType ==
+          VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
+         return wrapper_allocate_memory_dmabuf_import(device,
+            pAllocateInfo, pAllocator, pMemory);
+      return wrapper_allocate_memory_dmabuf_export(device,
+         pAllocateInfo, pAllocator, pMemory);
+   }
 
    VkMemoryPropertyFlags property_flags =
       device->physical->memory_properties.memoryTypes[
@@ -568,7 +763,8 @@ wrapper_AllocateMemory(VkDevice _device,
    else if (strstr(device->physical->resource_type, "dmabuf")) {
       WRAPPER_LOG(info, "Using DMABUF memory backend");
       result = wrapper_allocate_memory_dmaheap(device,
-         &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
+         &memory_allocate_info, pAllocator, &mem->dispatch_handle,
+         memory_allocate_info.allocationSize, &mem->fd);
    }
    else if (strstr(device->physical->resource_type, "opaque")) {
       WRAPPER_LOG(info, "Using opaque fd memory backend");
@@ -581,7 +777,8 @@ wrapper_AllocateMemory(VkDevice _device,
 #define VALID_HANDLE(type) (valid_handle_types == 0 || (type & valid_handle_types) != 0)
       if (VALID_HANDLE(VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)) {
          result = wrapper_allocate_memory_dmaheap(device,
-            &memory_allocate_info, pAllocator, &mem->dispatch_handle, &mem->fd);
+            &memory_allocate_info, pAllocator, &mem->dispatch_handle,
+            memory_allocate_info.allocationSize, &mem->fd);
       }
 
       if (result != VK_SUCCESS && VALID_HANDLE(VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID)) {
@@ -749,7 +946,7 @@ wrapper_UnmapMemory2KHR(VkDevice _device,
    struct wrapper_device_memory *mem;
 
    mem = wrapper_device_memory_from_handle(device, pMemoryUnmapInfo->memory);
-   if (!mem) {
+   if (!mem || !mem->map_address) {
       device->dispatch_table.UnmapMemory(device->dispatch_handle,
          pMemoryUnmapInfo->memory);
       return VK_SUCCESS;
