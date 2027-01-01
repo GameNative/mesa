@@ -230,7 +230,9 @@ set_wrapper_required_extensions(const struct vk_instance *instance,
    uint32_t count = *enable_extension_count;
 #define REQUIRED_EXTENSION(name) \
    assert (count < VK_INSTANCE_EXTENSION_COUNT); \
-   if (supported_instance_extensions->name) { \
+   if (supported_instance_extensions->name && \
+       (wrapper_instance_extensions.name || \
+        !instance->enabled_extensions.name)) { \
       enable_extensions[count++] = "VK_" #name; \
    }
    REQUIRED_EXTENSION(KHR_get_physical_device_properties2);
@@ -282,7 +284,7 @@ wrapper_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
    instance->vk.physical_devices.enumerate = enumerate_physical_device;
    instance->vk.physical_devices.destroy = destroy_physical_device;
 
-   for (int idx = 0; idx < pCreateInfo->enabledExtensionCount; idx++) {
+   for (int idx = 0; idx < VK_INSTANCE_EXTENSION_COUNT; idx++) {
       if (wrapper_instance_extensions.extensions[idx])
          continue;
 
