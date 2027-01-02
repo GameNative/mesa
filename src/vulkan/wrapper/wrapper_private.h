@@ -366,6 +366,7 @@ struct wrapper_command_buffer {
    bool dynamic_rendering_active;
    bool secondary;
    uint32_t trace_draws;
+   uint32_t trace_dispatches, trace_render_passes;
    uint8_t null_index_size;              /* index size while a null index buffer is bound */
    struct wrapper_stride_pipeline *stride_pipeline;
    VkPipeline stride_bound;
@@ -513,6 +514,8 @@ void wrapper_core13_free_device_create(void *storage);
 extern bool wrapper_trace_rendering;
 void wrapper_trace_init(void);
 void wrapper_trace(const char *fmt, ...) PRINTFLIKE(1, 2);
+uint32_t wrapper_trace_end_enter(VkCommandBuffer cb, const struct wrapper_command_buffer *wcb);
+void wrapper_trace_end_return(uint32_t id, VkCommandBuffer cb, VkResult result);
 void wrapper_trace_pipeline(struct wrapper_device *device, VkPipeline pipeline,
                             const VkGraphicsPipelineCreateInfo *info);
 /* WRAPPER_TRACE=pipelines: what the driver gets for each geometry or

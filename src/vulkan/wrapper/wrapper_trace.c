@@ -413,3 +413,28 @@ wrapper_trace_pipeline_create(struct wrapper_device *device,
       free(code);
    }
 }
+
+/* The rendering trace budget is exhausted during startup. Keep just these
+ * paired records independent of it, including when buffers are reused. */
+uint32_t
+wrapper_trace_end_enter(VkCommandBuffer cb, const struct wrapper_command_buffer *wcb)
+{
+   static uint32_t serial;
+   uint32_t id = p_atomic_inc_return(&serial);
+   char line[192];
+   snprintf(line, sizeof(line),
+            "EndCB enter id=%u cb=%p driver=%p secondary=%d renderingScopes=%u dispatches=%u",
+            id, (void *)cb, (void *)wcb->dispatch_handle, wcb->secondary,
+            wcb->trace_render_passes, wcb->trace_dispatches);
+   trace_write(line, false);
+   return id;
+}
+
+void
+wrapper_trace_end_return(uint32_t id, VkCommandBuffer cb, VkResult result)
+{
+   char line[112];
+   snprintf(line, sizeof(line), "EndCB return id=%u cb=%p result=%d",
+            id, (void *)cb, (int)result);
+   trace_write(line, false);
+}
