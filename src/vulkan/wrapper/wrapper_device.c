@@ -4399,6 +4399,8 @@ wrapper_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    if (wcb->device->emulate_push_descriptor)
       wrapper_push_pool_reset_all(wcb);
    wcb->trace_draws = 0;
+   wcb->trace_dispatches = 0;
+   wcb->trace_render_passes = 0;
    wcb->null_index_size = 0;
 
    VkCommandBufferBeginInfo legacy_begin;
@@ -4468,8 +4470,12 @@ wrapper_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
    WRAPPER_TRACE("end cb=%p draws=%u", (void *)commandBuffer, wcb->trace_draws);
+   const bool trace_end = wrapper_trace_rendering;
+   uint32_t id = unlikely(trace_end) ? wrapper_trace_end_enter(commandBuffer, wcb) : 0;
    VkResult result = wcb->device->dispatch_table.EndCommandBuffer(
       wcb->dispatch_handle);
+   if (unlikely(trace_end))
+      wrapper_trace_end_return(id, commandBuffer, result);
    return result;
 }
 
@@ -4880,6 +4886,7 @@ wrapper_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (unlikely(wrapper_trace_rendering))
       wrapper_trace_rendering_info(device, commandBuffer, pRenderingInfo);
    wcb->trace_draws = 0;
+   wcb->trace_render_passes++;
    if ((device->lower_load_op_none || device->lower_store_op_none) &&
        pRenderingInfo->colorAttachmentCount > WRAPPER_DYNAMIC_MAX_COLOR_ATTACHMENTS) {
       static bool logged;
@@ -5981,6 +5988,7 @@ wrapper_CmdDispatch(VkCommandBuffer commandBuffer, uint32_t groupCountX,
                     uint32_t groupCountY, uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_dispatches++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_COMPUTE);
    wcb->device->dispatch_table.CmdDispatch(wcb->dispatch_handle, groupCountX, groupCountY,
                                            groupCountZ);
@@ -5991,6 +5999,7 @@ wrapper_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer buffer,
                             VkDeviceSize offset)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_dispatches++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_COMPUTE);
    wcb->device->dispatch_table.CmdDispatchIndirect(wcb->dispatch_handle, buffer, offset);
 }
@@ -6001,6 +6010,7 @@ wrapper_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseGroupX,
                         uint32_t groupCountY, uint32_t groupCountZ)
 {
    VK_FROM_HANDLE(wrapper_command_buffer, wcb, commandBuffer);
+   wcb->trace_dispatches++;
    WRAPPER_PC_FLUSH(wcb, VK_PIPELINE_BIND_POINT_COMPUTE);
    wcb->device->dispatch_table.CmdDispatchBase(wcb->dispatch_handle, baseGroupX, baseGroupY,
                                                baseGroupZ, groupCountX, groupCountY,
